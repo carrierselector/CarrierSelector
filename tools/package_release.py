@@ -58,10 +58,14 @@ def copytree(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=lambda _d, names: [n for n in names if n in JUNK or n.startswith("._")])
 
 
-def write_sums(folder: Path, names: list[str]) -> None:
+def write_sums(folder: Path) -> None:
+    names = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*")
+                   if path.is_file() and path != folder / "SHA256.txt")
     lines = [f"{sha256(folder / name)}  {name}" for name in names]
     # newline="\n": on Windows text mode would write \r\n and break `sha256sum -c`.
-    (folder / "SHA256.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    # Use open() instead of write_text() for Python 3.9 compatibility (newline kwarg added in 3.10).
+    with open(folder / "SHA256.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def zip_folder(folder: Path, archive: Path) -> None:
@@ -112,12 +116,12 @@ def main(argv: list[str]) -> int:
         copy(args.binary, folder / "CarrierSelector", executable=True)
         copy(ROOT / "mac_assets" / "CarrierSelector.command", folder / "CarrierSelector.command", executable=True)
         copy(args.readme, folder / "README.txt")
-        write_sums(folder, ["CarrierSelector", "CarrierSelector.command"])
+        write_sums(folder)
     elif args.kind == "linux":
         copy(args.binary, folder / "CarrierSelector", executable=True)
         copy(ROOT / "linux_assets" / "CarrierSelector.sh", folder / "CarrierSelector.sh", executable=True)
         copy(ROOT / "linux_assets" / "README.txt", folder / "README.txt")
-        write_sums(folder, ["CarrierSelector", "CarrierSelector.sh"])
+        write_sums(folder)
     else:
         copy(ROOT / "windows_assets" / "CarrierSelector.cmd", folder / "CarrierSelector.cmd")
         copy(ROOT / "windows_assets" / "README.txt", folder / "README.txt")
@@ -128,9 +132,7 @@ def main(argv: list[str]) -> int:
             copy(ROOT / "tools" / name, app / "tools" / name)
         copytree(ROOT / "embedded_catalog", app / "embedded_catalog")
         copytree(args.runtime, folder / "runtime")
-        write_sums(folder, ["CarrierSelector.cmd", "app/carrier_app.py", "app/launcher.py",
-                            "app/tools/build_selector_ipcc.py", "app/tools/install_prepared_pair.py",
-                            "app/tools/read_phone_carrier_state.py"])
+        write_sums(folder)
 
     slug = re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-")
     archive = args.out / f"CarrierSelector-v{version}-{slug}.zip"

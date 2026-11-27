@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CarrierSelector на чистом Python: один запуск для macOS, Windows и Linux.
 
-Нужен только Python 3.10 или новее.  Библиотеки (pymobiledevice3 и
+Нужен только Python 3.12 или новее.  Библиотеки (pymobiledevice3 и
 cryptography) при первом запуске ставятся в папку .venv рядом с программой —
 системный Python и другие программы не затрагиваются.
 """
@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-MIN_PYTHON = (3, 10)
-MIN_PMD3 = (11, 49)          # проверенные версии pymobiledevice3: 11.49 и 11.55
+MIN_PYTHON = (3, 12)
+PINNED_PMD3 = "11.49.1"      # Matches python_assets/requirements.txt.
 HERE = Path(__file__).resolve().parent
 VENV = HERE / ".venv"
 REQUIREMENTS = HERE / "requirements.txt"
@@ -53,10 +54,13 @@ def dependencies_ready() -> bool:
     from importlib import metadata
     try:
         pmd3 = metadata.version("pymobiledevice3")
-        metadata.version("cryptography")
+        crypto = metadata.version("cryptography")
     except metadata.PackageNotFoundError:
         return False
-    return _version(pmd3) >= MIN_PMD3
+    if not re.fullmatch(r"\d+(?:\.\d+)*", crypto):
+        return False
+    crypto_version = (_version(crypto) + (0, 0, 0))[:3]
+    return pmd3 == PINNED_PMD3 and crypto_version >= (43, 0, 0)
 
 
 def venv_python() -> Path:
@@ -143,6 +147,9 @@ def main() -> int:
               f"{sys.version.split()[0]}. Установите свежий Python с python.org.")
         return 2
     configure_console()
+    if not (HERE / "embedded_catalog" / "catalog.json").is_file():
+        print("Не найден встроенный каталог CarrierSelector. Восстановите полный комплект программы.")
+        return 1
     if dependencies_ready():
         return run_app()
     # Библиотеки уже стоят в своей .venv: запускаемся через неё (один раз).

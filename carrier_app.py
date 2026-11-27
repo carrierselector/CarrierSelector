@@ -10,6 +10,7 @@ import functools
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import platform
@@ -19,7 +20,50 @@ import shutil
 import sys
 import traceback
 import unicodedata
+import warnings
 import zipfile
+
+
+# Two third-party diagnostics that say nothing about this program's work.
+#
+# urllib3 v2 warns when the interpreter is built against LibreSSL: that is the
+# Apple Command Line Tools python3.9 that a local build uses (releases built by
+# CI run on python.org 3.14 with OpenSSL 3 and never show it).  requests and
+# urllib3 are pulled in by pymobiledevice3.utils.download_file(), the IPSW
+# downloader; this program never calls it and makes no HTTPS request at all.
+# Only that one message from the urllib3 module is dropped, and only as a
+# warning: LibreSSL stays an unsupported urllib3 backend, and SSL errors from
+# the lockdown path keep their own type and message.
+#
+# asyncio logs "returning true from eof_received() has no effect when using ssl"
+# when a stream protocol created before a start_tls() upgrade returns True
+# (asyncio/streams.py keeps _over_ssl False in that case).  asyncio itself only
+# notes that the value is ignored; pymobiledevice3 triggers it when it upgrades
+# a lockdown socket to TLS.
+_URLLIB3_OPENSSL_WARNING = (r"urllib3 v2 only supports OpenSSL 1\.1\.1\+, "
+                           r"currently the 'ssl' module is compiled with .*")
+_ASYNCIO_SSL_EOF_MESSAGE = "returning true from eof_received() has no effect when using ssl"
+
+
+class _DropKnownAsyncioNoise(logging.Filter):
+    """Hide one informational asyncio record; every other record passes through."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.WARNING or record.exc_info is not None:
+            return True
+        return record.getMessage() != _ASYNCIO_SSL_EOF_MESSAGE
+
+
+def quiet_third_party_warnings() -> None:
+    """Apply the two filters above; safe to call more than once."""
+    warnings.filterwarnings("ignore", message=_URLLIB3_OPENSSL_WARNING,
+                            category=Warning, module=r"urllib3$")
+    asyncio_logger = logging.getLogger("asyncio")
+    if not any(isinstance(item, _DropKnownAsyncioNoise) for item in asyncio_logger.filters):
+        asyncio_logger.addFilter(_DropKnownAsyncioNoise())
+
+
+quiet_third_party_warnings()
 
 from pymobiledevice3 import exceptions as pmd3_exceptions
 from pymobiledevice3.exceptions import ConnectionTerminatedError, PyMobileDevice3Exception
@@ -37,10 +81,27 @@ from tools.read_phone_carrier_state import read_states
 
 
 PROFILE_PAGE = 15
-APP_VERSION = "6.5.1"
+APP_VERSION = "6.5.2"
 
 # Waiting limits (seconds).  Module-level so the offline test-suite can shorten them.
 POLL_INTERVAL = 3
+
+class LostStateReading(OSError):
+    """A state read died on its own; the phone is not known to be unchanged.
+
+    Deliberately not a CancelledError: a cancelled operation must stay
+    cancelled, while a read that broke because its socket vanished is worth
+    another attempt.
+    """
+
+
+# A reboot drops the USB link in the middle of a state read.  Inside the read
+# pymobiledevice3 raises CancelledError from its own cleanup, so the polls never
+# await read_states() directly: _read_states_once() keeps that apart from the
+# operation being cancelled and reports it as LostStateReading (a POLL_ERRORS
+# member).  CancelledError itself is not in POLL_ERRORS on purpose.
+POLL_ERRORS = (BuildError, OSError, RuntimeError, asyncio.TimeoutError,
+               PyMobileDevice3Exception)
 RECONNECT_TIMEOUT = 60
 AFTER_SEND_TIMEOUT = 90
 VERIFY_TIMEOUT = 240
@@ -656,7 +717,7 @@ def valid_original_identity(value: object) -> bool:
     return True
 
 
-def recover_legacy_baseline(state: dict[str, object]) -> dict[str, object] | None:
+def recover_legacy_baseline(state: dict[str, object], *, exact_only: bool = False) -> dict[str, object] | None:
     """Recover the original profile only from a receipt for this exact SIM."""
     digest = selector_digest(state)
     evidence: dict[tuple[str, str], list[tuple[float, dict[str, object]]]] = {}
@@ -713,6 +774,10 @@ def recover_legacy_baseline(state: dict[str, object]) -> dict[str, object] | Non
                 continue
             recorded_digest = selector_hashes[index] if index < len(selector_hashes) else None
             exact = recorded_digest == digest
+            if recorded_digest is not None and not exact:
+                continue
+            if exact_only and not exact:
+                continue
             if not exact:
                 target = (str(desired.get("bundle_identifier", "")), str(desired.get("bundle_version", "")))
                 matches = evidence.get(target, [])
@@ -829,7 +894,20 @@ def remember_baseline(
     state: dict[str, object], *, allow_current: bool = True,
 ) -> dict[str, object] | None:
     existing = load_baseline(state)
-    exact_receipt = recover_legacy_baseline(state)
+    exact_receipt = recover_legacy_baseline(state, exact_only=True)
+    if not existing and not exact_receipt:
+        legacy = recover_legacy_baseline(state)
+        if legacy:
+            print("Найдена старая запись исходного профиля без точной привязки к SIM:",
+                  f"{legacy['bundle_identifier']} {legacy['bundle_version']}.")
+            print("Используйте её только если уверены, что запись относится к этой SIM.")
+            try:
+                approved = input("Использовать старую запись? Введите YES: ").strip() == "YES"
+            except EOFError:
+                approved = False
+            if not approved:
+                return None
+            exact_receipt = legacy
     # Exact-selector receipts repair baselines written by builds that matched
     # receipts only by kOne/kTwo and could therefore cross two different phones.
     original = exact_receipt or existing or recover_private_state_baseline(state)
@@ -1085,6 +1163,9 @@ def line_label(line: dict[str, object], index: int | None = None) -> str:
 
 
 def valid_line(line: dict[str, object]) -> bool:
+    # Conflicting observations must never be treated as an installable SIM.
+    if line.get("conflict") is True:
+        return False
     try:
         normalized_selector(str(line.get("imsi", "")), str(line.get("iccid", "")))
         return True
@@ -1094,7 +1175,9 @@ def valid_line(line: dict[str, object]) -> bool:
 
 def line_status(line: dict[str, object]) -> str:
     if line.get("conflict"):
-        return "недоступно: iPhone сообщил одинаковые данные для двух SIM"
+        if line.get("conflict_reason") == "duplicate":
+            return "недоступно: iPhone сообщил одинаковые данные для двух SIM"
+        return "недоступно: iPhone сообщил противоречивые данные SIM"
     missing = []
     if not str(line.get("imsi", "")).strip():
         missing.append("IMSI")
@@ -1493,6 +1576,42 @@ def _is_active(line: dict[str, object] | None, desired: dict[str, object]) -> bo
         return False
 
 
+def _swallow_task_result(task: "asyncio.Future[object]") -> None:
+    """Read the outcome so a task we had to abandon cannot log a warning."""
+    with contextlib.suppress(BaseException):
+        task.exception()
+
+
+async def _read_states_once(timeout: float = 25) -> dict[str, object]:
+    """Read the phone state without confusing a broken read with a real stop.
+
+    pymobiledevice3 raises CancelledError from its own socket cleanup when the
+    USB link disappears while a read is in flight.  Awaited directly (and
+    especially inside asyncio.wait_for) that looks exactly like the operation
+    being cancelled and would abort the whole run with a traceback during the
+    reboot after a send.  The read therefore runs as a child task: cancellation
+    aimed at this operation escapes from asyncio.wait itself and is re-raised
+    untouched, while a read that cancelled itself is reported as
+    LostStateReading and retried by the caller like any other poll error.
+    """
+    task = asyncio.ensure_future(read_states())
+    task.add_done_callback(_swallow_task_result)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except BaseException:
+        task.cancel()
+        raise
+    if not done:
+        # cancel() plus the done-callback is the whole cleanup: awaiting the child
+        # here would be an await point where a cancellation of this operation can
+        # be swallowed, turning a real stop into a timeout.
+        task.cancel()
+        raise asyncio.TimeoutError("чтение состояния iPhone не завершилось")
+    if task.cancelled():
+        raise LostStateReading("чтение состояния iPhone прервалось при обрыве связи")
+    return task.result()
+
+
 async def wait_for_plan(
     items: list[dict[str, object]], timeout: float | None = None,
 ) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]]]:
@@ -1505,11 +1624,12 @@ async def wait_for_plan(
     while loop.time() < deadline:
         await asyncio.sleep(POLL_INTERVAL)
         try:
-            overview = await asyncio.wait_for(read_states(), 25)
-        except (BuildError, OSError, RuntimeError, asyncio.TimeoutError, PyMobileDevice3Exception):
+            overview = await _read_states_once(25)
+        except POLL_ERRORS:
             continue
         if serials and str(overview.get("udid", "")) not in serials:
             continue  # another phone is attached; keep waiting for ours
+        verified = {}
         for item in items:
             key = str(item["manifest"]["selector_sha256"])
             line = _line_for(overview, item["manifest"])
@@ -1534,16 +1654,18 @@ async def wait_for_reboot(serials: set[str], timeout: float | None = None) -> bo
     deadline = loop.time() + (REBOOT_DOWN_TIMEOUT if timeout is None else timeout)
     while loop.time() < deadline:
         try:
-            devices = await asyncio.wait_for(list_devices(), 10)
+            devices = await asyncio.wait_for(list_devices(), max(0.001, min(10, deadline - loop.time())))
         except (OSError, asyncio.TimeoutError, PyMobileDevice3Exception):
-            return True  # usbmux itself lost the phone
+            # A failed query says nothing about whether the phone disconnected.
+            await asyncio.sleep(min(1.0, POLL_INTERVAL, max(0, deadline - loop.time())))
+            continue
         present = [
             device for device in devices if getattr(device, "connection_type", "") == "USB"
             and (not serials or str(getattr(device, "serial", "")) in serials)
         ]
         if not present:
             return True
-        await asyncio.sleep(min(1.0, POLL_INTERVAL))
+        await asyncio.sleep(min(1.0, POLL_INTERVAL, max(0, deadline - loop.time())))
     return False
 
 
@@ -1555,8 +1677,8 @@ async def wait_for_selected_lines(items: list[dict[str, object]], timeout: float
     while loop.time() < deadline:
         await asyncio.sleep(POLL_INTERVAL)
         try:
-            overview = await asyncio.wait_for(read_states(), 25)
-        except (BuildError, OSError, RuntimeError, asyncio.TimeoutError, PyMobileDevice3Exception):
+            overview = await _read_states_once(25)
+        except POLL_ERRORS:
             continue
         if serials and str(overview.get("udid", "")) not in serials:
             continue
@@ -1740,6 +1862,11 @@ async def execute_plan(
                 )
                 sent.append(item)
                 log("send", slot=item["state"].get("slot"), result="completed")
+                # install_from_bytes returns after installd answered Complete.
+                # The percentage bar of pymobiledevice3 is not shown (it stays at
+                # 0 % for carrier bundles), so the transfer is reported by this
+                # line and the outcome is proven later from the SIM state.
+                print(f"{label}: передача пакета завершена, iPhone ответил «Complete».")
             except InstallRejectedError as exc:
                 rejected.append((item, str(exc)))
                 log("send", slot=item["state"].get("slot"), result="rejected", reason=str(exc))
@@ -1815,8 +1942,6 @@ async def execute_plan(
         seen=[_short_profile(line) for line in last_seen.values()])
     if not rebooted:
         save("restart_not_observed", finished_utc=_now())
-        if not missing:
-            marker.unlink(missing_ok=True)
         print("ВНИМАНИЕ: перезагрузка не обнаружена, поэтому результат не окончательный.")
         for item in sent:
             seen = last_seen.get(str(item["manifest"]["selector_sha256"]))
@@ -2101,6 +2226,7 @@ def restore_interactive(catalog: dict[str, object]) -> int:
 
 RESET_LOG_WAIT = 15.0      # seconds to wait for CommCenter's answer after the upload
 RESET_LOG_SETTLE = 1.5     # let the log stream start before the upload
+RESET_LOG_START_TIMEOUT = 25.0
 
 
 @functools.lru_cache(maxsize=None)
@@ -2181,24 +2307,98 @@ def reset_donor(catalog: dict[str, object], line: dict[str, object],
     return dict(catalog["revert"], key="mts73-common", legacy=False)
 
 
-def _note_reset_message(message: str, selector: str, evidence: dict[str, object]) -> None:
-    if "Install bundle:" in message:
+# A name character directly before the selector means it belongs to a longer
+# name (e.g. `Telia_dk<selector>`). A slash is allowed on the left because the
+# selector is normally searched together with its `Carrier Bundles/iPhone/` path.
+_NAME_LEFT = re.compile(r"[A-Za-z0-9._-]")
+# After the selector, a name character or a slash means a different name or a
+# path inside the bundle (`<selector>/payload`), never the bundle itself.
+_NAME_RIGHT = re.compile(r"[A-Za-z0-9._/-]")
+
+
+def _selector_mentioned(message: str, selector: str) -> bool:
+    """True only when the selector appears as a complete, standalone name.
+
+    A plain substring test would also accept `<selector>.backup`, a longer name
+    that merely starts with our selector, a name that ends with it, or a path
+    inside the bundle, and would attribute another bundle's event to this SIM.
+    """
+    start = 0
+    while True:
+        index = message.find(selector, start)
+        if index < 0:
+            return False
+        end = index + len(selector)
+        left_ok = index == 0 or not _NAME_LEFT.match(message[index - 1])
+        right_ok = end >= len(message) or not _NAME_RIGHT.match(message[end])
+        if left_ok and right_ok:
+            return True
+        start = index + 1
+
+
+def _advance_baseline(evidence: dict[str, object]) -> None:
+    """Move the device-clock baseline to the newest record seen so far.
+
+    Called right before the packet is sent: the first stream entry only proves
+    the stream is alive, while a buffered record delivered after it can still
+    be older than the send and must not confirm anything.
+    """
+    newest = evidence.get("last_entry_ts")
+    if not isinstance(newest, datetime):
+        return
+    baseline = evidence.get("baseline_ts")
+    if not isinstance(baseline, datetime) or newest > baseline:
+        evidence["baseline_ts"] = newest
+
+
+def _predates_send(evidence: dict[str, object], event_time: object) -> bool:
+    """True when the device generated the event before our send.
+
+    `send_started` marks when the program *sent*, but a stream can deliver an
+    older buffered record afterwards. The device timestamp of the last record
+    seen before sending is a device-clock baseline, so no host/device clock
+    skew is involved and receipt time is never confused with event time.
+    """
+    baseline = evidence.get("baseline_ts")
+    if baseline is None or not isinstance(event_time, datetime):
+        return False
+    if not isinstance(baseline, datetime):
+        return False
+    return event_time < baseline
+
+
+def _note_reset_message(message: str, selector: str, evidence: dict[str, object],
+                        *, after_send: bool = True, event_time: object = None) -> None:
+    """Collect only events that can belong to this request.
+
+    The path scopes an event to this SIM; once the stream is open, only lines
+    generated after our own send are accepted, so a deletion performed by
+    another tool before or during the wait cannot be mistaken for ours.
+    """
+    if "Install bundle:" in message and _selector_mentioned(message, selector):
         evidence["install_seen"] = True
-    if "Deleting Bundle" in message and f"Carrier Bundles/iPhone/{selector}" in message:
+    if not after_send:
+        return
+    if _predates_send(evidence, event_time):
+        return
+    if "Deleting Bundle" in message and _selector_mentioned(
+            message, f"Carrier Bundles/iPhone/{selector}"):
         evidence["removed"] = True
-    if "No symlinks available" in message:
-        evidence["no_symlinks"] = True
-    if "Verification is failing" in message and selector in message:
+    if "Verification is failing" in message and _selector_mentioned(message, selector):
         evidence["kept_invalid"] = True
-    match = re.search(r'"?kInstallResult"?\s*[:=]\s*"?(true|false|1|0)', message)
-    if match and "result" not in evidence:
-        evidence["result"] = match.group(1) in {"true", "1"}
+    # Generic result messages have no established operation identifier.
+    # Do not attribute them to this request, even if they occur nearby.
+    # They are recorded apart so a warning can be raised, never a confirmation.
+    if '"kInstallResult"' in message:
+        accepted = '"kInstallResult": true' in message
+        evidence["generic_result"] = bool(evidence.get("generic_result")) or accepted
 
 
 async def watch_reset_answer(serial: str | None, selector: str, started: asyncio.Event,
                              answered: asyncio.Event, evidence: dict[str, object]) -> None:
-    """Read CommCenter's live log while the reset package is sent.  Never raises:
-    without the log the result is still checked by the profile after reboot."""
+    """Read CommCenter's live log while the reset package is sent; never raises."""
+    # Selector or ordering alone cannot link generic results to this operation.
+    evidence["transaction_correlated"] = False
     try:
         from pymobiledevice3.lockdown import create_using_usbmux
         from pymobiledevice3.services.os_trace import OsTraceService
@@ -2211,23 +2411,39 @@ async def watch_reset_answer(serial: str | None, selector: str, started: asyncio
             payload = (pids or {}).get("Payload") or {} if isinstance(pids, dict) else {}
             pid = next((int(p) for p, v in payload.items()
                         if isinstance(v, dict) and v.get("ProcessName") == "CommCenter"), -1)
+            if pid < 0:
+                raise RuntimeError("CommCenter process unavailable")
             async with OsTraceService(lockdown) as service:
+                stream = service.syslog(pid=pid)
+                # A pending iterator may still be initializing or may have stalled.
+                # The first entry proves the stream is actually delivering events.
+                entry = await stream.__anext__()
                 evidence["log"] = True
+                # Device-clock marker taken before sending: anything older is a
+                # buffered record, not a reaction to our packet.
+                evidence["baseline_ts"] = getattr(entry, "timestamp", None)
                 started.set()
-                async for entry in service.syslog(pid=pid):
-                    _note_reset_message(str(getattr(entry, "message", "")), selector, evidence)
-                    if "result" in evidence:
+                while True:
+                    stamp = getattr(entry, "timestamp", None)
+                    if isinstance(stamp, datetime):
+                        # Out-of-order delivery must not lower the baseline.
+                        seen = evidence.get("last_entry_ts")
+                        if not isinstance(seen, datetime) or stamp > seen:
+                            evidence["last_entry_ts"] = stamp
+                    _note_reset_message(str(getattr(entry, "message", "")), selector, evidence,
+                                        after_send=bool(evidence.get("send_started")),
+                                        event_time=stamp)
+                    if evidence.get("transaction_correlated") is True and "result" in evidence:
                         answered.set()
                         break
+                    entry = await stream.__anext__()
         finally:
             with contextlib.suppress(Exception):
                 await lockdown.close()
     except asyncio.CancelledError:
         raise
-    except Exception as exc:  # the log is evidence, not a requirement
+    except Exception as exc:  # missing evidence leaves the reset unconfirmed
         evidence["log_error"] = type(exc).__name__
-    finally:
-        started.set()
 
 
 def _reset_line(overview: dict[str, object], digest: str) -> dict[str, object] | None:
@@ -2259,11 +2475,12 @@ async def wait_for_reset(items: list[dict[str, object]], timeout: float | None =
     while loop.time() < deadline:
         await asyncio.sleep(POLL_INTERVAL)
         try:
-            overview = await asyncio.wait_for(read_states(), 25)
-        except (BuildError, OSError, RuntimeError, asyncio.TimeoutError, PyMobileDevice3Exception):
+            overview = await _read_states_once(25)
+        except POLL_ERRORS:
             continue
         if serials and str(overview.get("udid", "")) not in serials:
             continue
+        done = set()
         for item in items:
             line = _reset_line(overview, item["digest"])
             if line is not None:
@@ -2303,10 +2520,41 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
         started, answered = asyncio.Event(), asyncio.Event()
         watcher = asyncio.create_task(
             watch_reset_answer(serial, item["selector"], started, answered, evidence))
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(started.wait(), 25)
-        await asyncio.sleep(RESET_LOG_SETTLE)
+        readiness = asyncio.create_task(started.wait())
+        try:
+            await asyncio.wait({readiness, watcher}, timeout=RESET_LOG_START_TIMEOUT,
+                               return_when=asyncio.FIRST_COMPLETED)
+            if not started.is_set() or watcher.done():
+                raise BuildError("наблюдение CommCenter не запущено")
+            await asyncio.sleep(RESET_LOG_SETTLE)
+            if watcher.done():
+                raise BuildError("наблюдение CommCenter прервалось перед отправкой")
+            current = await _read_states_once(25)
+            if (serial and str(current.get("udid", "")) != serial) or _reset_line(current, item["digest"]) is None:
+                raise BuildError("iPhone или выбранная SIM изменились перед отправкой")
+            if watcher.done():
+                raise BuildError("наблюдение CommCenter прервалось перед отправкой")
+        except POLL_ERRORS as exc:
+            reason = explain_error(exc)
+            for rest in items[index:]:
+                not_sent.append((rest, reason))
+            print(f"{label}: пакет не отправлен — {reason}")
+            watcher.cancel()
+            with contextlib.suppress(BaseException):
+                await watcher
+            break
+        except BaseException:
+            watcher.cancel()
+            with contextlib.suppress(BaseException):
+                await watcher
+            raise
+        finally:
+            readiness.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await readiness
         print(f"Сброс: {label} → отправляю пакет сброса...")
+        _advance_baseline(evidence)
+        evidence["send_started"] = True
         try:
             await send_once(item["payload"], expected_serial=serial)
             sent.append(item)
@@ -2331,8 +2579,11 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
         watcher.cancel()
         with contextlib.suppress(BaseException):
             await watcher
+        # observed_result is the unscoped CommCenter answer: log it for support,
+        # but never read it back as the outcome of this request.
         log("reset_send", slot=item["state"].get("slot"),
-            result={True: "accepted", False: "rejected"}.get(evidence.get("result"), "unknown"),
+            observed_result={True: "accepted", False: "rejected"}.get(
+                evidence.get("generic_result"), "unknown"),
             removed=bool(evidence.get("removed")), no_symlinks=bool(evidence.get("no_symlinks")),
             log_error=evidence.get("log_error", ""))
         if evidence.get("result") is True:
@@ -2372,8 +2623,12 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
         evidence = item["evidence"]
         log("reset_verify", slot=item["state"].get("slot"), done=item["digest"] in done, after=now,
             rebooted=rebooted)
-        removed = evidence.get("result") is False and (evidence.get("removed") or evidence.get("no_symlinks"))
-        if evidence.get("result") is True:
+        # Deletion proof is the selector-scoped CommCenter line: it names this
+        # SIM's own bundle path, so it cannot belong to another SIM's request.
+        # CommCenter's generic kInstallResult has no operation identifier and is
+        # kept separately: it may raise a warning, never confirm anything.
+        removed = evidence.get("removed") is True
+        if evidence.get("generic_result") is True:
             problems += 1
             print(f"  {label}: сейчас {now}. iOS приняла пакет сброса, привязка может остаться.")
             print("    Верните исходный профиль старым способом: пункт 7.")
@@ -2388,25 +2643,25 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
             print("    Повтор пункта 3 безопасен; запасной путь — пункт 7.")
         elif not item.get("expected"):
             if removed:
-                print(f"  {label}: привязка удалена; своего профиля у этой сети в iOS нет, "
-                      f"iPhone использует общие настройки iOS (сейчас {now}).")
+                print(f"  {label}: журнал iPhone сообщил об удалении привязки; "
+                      f"своего профиля у этой сети в iOS нет (сейчас {now}).")
             else:
                 problems += 1
                 print(f"  {label}: сейчас {now}. Журнал iPhone не подтвердил удаление привязки.")
         elif removed:
-            print(f"  {label}: привязка удалена, работает встроенный профиль iOS {now}.")
-        elif evidence.get("log"):
-            print(f"  {label}: работает встроенный {now}. Ответа iOS в журнале не видно, но "
-                  "профиль правильный.")
+            # Only the selector-scoped deletion line is evidence: it is reported
+            # as such, and the profile check proves identifier and version only,
+            # not that the active bundle is the built-in one.
+            print(f"  {label}: журнал iPhone сообщил об удалении привязки; на SIM сейчас {now}.")
         else:
-            print(f"  {label}: работает {now} — профиль оператора из iOS. Журнал iPhone прочитать "
-                  "не удалось, поэтому удаление привязки подтверждено только по профилю.")
+            problems += 1
+            print(f"  {label}: сейчас {now}. Удаление привязки не подтверждено журналом iPhone.")
     for item, reason in not_sent:
         problems += 1
         print(f"  {slot_label(item['state'].get('slot'))}: не отправлено — {reason}")
     if problems:
         return 3
-    print("Готово. Дальше профиль оператора обновляется вместе с iOS.")
+    print("Готово.")
     return 0
 
 
@@ -2418,8 +2673,8 @@ async def wait_for_selected_lines_by_digest(items: list[dict[str, object]],
     while loop.time() < deadline:
         await asyncio.sleep(POLL_INTERVAL)
         try:
-            overview = await asyncio.wait_for(read_states(), 25)
-        except (BuildError, OSError, RuntimeError, asyncio.TimeoutError, PyMobileDevice3Exception):
+            overview = await _read_states_once(25)
+        except POLL_ERRORS:
             continue
         if serials and str(overview.get("udid", "")) not in serials:
             continue
@@ -2463,8 +2718,11 @@ def reset_interactive(catalog: dict[str, object]) -> int:
         print(f"  {line_label(line)} → {target}{note}")
     print("\nКак это работает: на SIM отправляется пакет её оператора с пустым списком SIM.")
     print("iOS удаляет пакет, ранее привязанный к этой SIM, а сам новый пакет не принимает.")
-    print("После перезагрузки iPhone работает на профиле, встроенном в iOS, — как до любых")
-    print("установок, и дальше этот профиль обновляется вместе с iOS. Другая SIM не затрагивается.")
+    print("Подтверждением служит только запись журнала iPhone об удалении этой привязки:")
+    print("она называет пакет именно этой SIM и появляется после отправки. После перезагрузки")
+    print("программа проверяет читаемые имя и версию профиля; отсутствие других привязок")
+    print("и встроенное происхождение профиля этим не доказываются — по имени и версии")
+    print("встроенный профиль и пакет, привязанный к SIM, неразличимы. Другая SIM не затрагивается.")
     if input("Для одной отправки на линию и одной перезагрузки введите RESET: ").strip() != "RESET":
         print("Отменено; телефон не изменён.")
         return 0
@@ -2519,7 +2777,7 @@ def run_menu() -> int:
         except Exception as exc:
             last_result = 2
             log("error", action=choice, error=f"{type(exc).__name__}: {exc}",
-                trace="".join(traceback.format_exception(exc))[-4000:])
+                trace="".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-4000:])
             print(f"ОШИБКА: {explain_error(exc)}")
             print("Повторная установка автоматически не выполнялась.")
             print(f"Журнал для разбора (без номеров SIM): {log_path()}")

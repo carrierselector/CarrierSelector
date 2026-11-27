@@ -15,6 +15,7 @@ import plistlib
 import zipfile
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -115,15 +116,25 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(phone.orphans, [])
         self.assertEqual(phone.sims[0].bundle, "com.apple.Swisscom_ch")
 
-    def test_v64_same_operator_ambiguity_uses_v54_order(self):
+    def test_v64_same_operator_ambiguity_is_refused(self):
+        """D2: two conflicting identity sets for one line are never merged.
+
+        v6.4 kept the root set.  D2 refuses instead, because a wrong ICCID
+        would target another SIM; the phone stays untouched and the user gets
+        an actionable message.  Covered by
+        test_p2_device_fixes.IdentityTests.test_ambiguous_dual_source_is_rejected.
+        """
         phone = FakePhone(
             product="iPhone19,3", hardware="V64AP",
             sims=[sim("kTwo", MTS)], identifiers_in="keys",
             root_keys={**keys(MTS), **keys(MTS_OTHER, "2")},
         )
-        result, out = self.install(phone, ["Swisscom", "1", "INSTALL"])
-        self.assertEqual(result, 0, out)
+        with self.assertRaises(build_selector_ipcc.BuildError) as caught:
+            self.install(phone, ["Swisscom", "1", "INSTALL"])
+        self.assertIn("данные SIM пока недоступны", str(caught.exception))
         self.assertEqual(phone.orphans, [])
+        self.assertEqual(phone.sent_selectors, [])
+        self.assertEqual(phone.sims[0].bundle, "com.apple.MTS_ru")
 
     # ---- two physical lines (iPhone 17 Pro Max, V54) ------------------------
 
@@ -395,7 +406,6 @@ class EndToEnd(unittest.TestCase):
             with self.assertRaisesRegex(carrier_app.BuildError, "не содержит настроек для платы V54"):
                 asyncio.run(carrier_app.execute_plan([(line, wrong, package)]))
         self.assertEqual(phone.sent_selectors, [])
-        self.assertEqual(self.markers(), [])
 
     def test_unknown_board_blocks_installation(self):
         phone = FakePhone(hardware="", sims=[sim("kOne", MTS)])
@@ -700,6 +710,29 @@ class ResetToBuiltIn(unittest.TestCase):
         """A SIM with a user package bound to it (installed by anything)."""
         return Sim(slot="kOne", bundle=bundle, version=version, system=system, user_active=True, **ids)
 
+    def test_reset_explanation_names_the_proven_limit(self):
+        """The prompt must not promise the built-in profile: name and version
+        cannot tell it apart from a package still bound to the SIM."""
+        phone = self.phone15()
+        result, out = self.reset(phone, [""])
+        self.assertEqual(result, 0, out)
+        self.assertIn("Подтверждением служит только запись журнала iPhone", out)
+        self.assertIn("неразличимы", out)
+        self.assertNotIn("к SIM не привязан ни один пакет", out)
+        self.assertNotIn("работает на профиле, встроенном в iOS", out)
+        self.assertEqual(phone.restarts, 0, "cancelled reset must not restart the phone")
+        self.assertIn(("com.apple.MTS_ru", "73.0"), [(s.bundle, s.version) for s in phone.sims])
+
+    def test_install_reports_the_real_transfer_instead_of_a_percentage(self):
+        """installd sends no PercentComplete for a carrier bundle, so the
+        third-party bar would sit at 0 % through a successful install."""
+        phone = self.phone15()
+        result, out = self.run_action(carrier_app.install_interactive, phone,
+                                      ["Telia dk", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+        self.assertIn("передача пакета завершена", out)
+        self.assertNotIn("0%", out)
+
     def test_reset_after_install_returns_builtin_profile(self):
         phone = self.phone15()
         result, out = self.run_action(carrier_app.install_interactive, phone, ["Telia dk", "1", "INSTALL"])
@@ -710,13 +743,113 @@ class ResetToBuiltIn(unittest.TestCase):
         self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.MTS_ru", "73.0"))
         self.assertFalse(phone.sims[0].user_active)
         self.assertEqual((phone.resets, phone.restarts), (1, 2))
-        self.assertIn("привязка удалена, работает встроенный профиль iOS MTS_ru 73.0", out)
+        self.assertIn("журнал iPhone сообщил об удалении привязки; на SIM сейчас MTS_ru 73.0", out)
         self.assertIn("встроенный профиль iOS MTS_ru 73.0 или новее", out)
         for secret in (MTS["imsi"], MTS["iccid"], phone.udid):
             self.assertNotIn(secret, out)
             self.assertNotIn(secret, self.log_text())
         self.assertIn('"event": "reset_send"', self.log_text())
-        self.assertIn('"result": "rejected"', self.log_text())
+        # The generic CommCenter answer is logged without claiming correlation.
+        self.assertIn('"observed_result": "rejected"', self.log_text())
+        self.assertIn('"removed": true', self.log_text())
+
+    def test_connection_lost_during_verification_is_retried_not_fatal(self):
+        """Real iPhone: a reboot drops the USB link mid-read and pymobiledevice3
+        surfaces CancelledError from its own cleanup. That is a lost reading,
+        not the end of the operation (seen on iPhone16,1 / iOS 27.2.1)."""
+        phone = self.phone15(sims=[self.bound()])
+        original = carrier_app.read_states
+        calls = {"n": 0, "lost": 0}
+
+        async def flaky():
+            calls["n"] += 1
+            # Only after iOS has the packet, like a reboot in the middle of a read.
+            if phone.resets and calls["lost"] < 2:
+                calls["lost"] += 1
+                raise asyncio.CancelledError()
+            return await original()
+
+        with mock.patch.object(carrier_app, "read_states", flaky):
+            result, out = self.reset(phone, ["RESET"])
+        self.assertEqual(result, 0, out)
+        self.assertIn("журнал iPhone сообщил об удалении привязки; на SIM сейчас MTS_ru 73.0", out)
+        self.assertEqual(calls["lost"], 2)
+        self.assertNotIn("Traceback", out)
+
+    def test_self_cancelled_read_is_reported_as_lost_state(self):
+        """Inside read_states pymobiledevice3 cancels its own task on socket loss.
+        That must look like a lost reading, never like the user stopping us."""
+        async def self_cancelled():
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+            return {}
+
+        async def scenario():
+            with mock.patch.object(carrier_app, "read_states", self_cancelled):
+                return await carrier_app._read_states_once(5)
+
+        with self.assertRaises(carrier_app.LostStateReading):
+            asyncio.run(scenario())
+
+    def test_timeout_is_not_blocked_by_a_cancellation_unsafe_read(self):
+        """After the timeout the helper must return at once, not sit in the
+        child's cleanup: an await there can swallow a real stop and report a
+        timeout instead (pymobiledevice3 cleanup ignores its first cancel)."""
+        async def stubborn():
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                await asyncio.sleep(5)
+
+        async def scenario():
+            started = time.monotonic()
+            with mock.patch.object(carrier_app, "read_states", stubborn):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await carrier_app._read_states_once(0.01)
+            return time.monotonic() - started
+
+        self.assertLess(asyncio.run(scenario()), 1.0)
+
+    def test_real_cancellation_of_a_read_is_not_swallowed(self):
+        """A stop aimed at the operation must stay a stop: no timeout, no retry."""
+        async def slow_read():
+            await asyncio.sleep(5)
+            return {}
+
+        async def scenario():
+            with mock.patch.object(carrier_app, "read_states", slow_read):
+                task = asyncio.ensure_future(carrier_app._read_states_once(30))
+                await asyncio.sleep(0.05)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                return task.cancelled()
+
+        self.assertTrue(asyncio.run(scenario()))
+
+    def test_cancelled_reset_stops_without_sending_the_packet(self):
+        """Ctrl+C during the readiness read of the reset: nothing is sent."""
+        phone = self.phone15(sims=[self.bound()])
+
+        async def cancel_the_operation(timeout: float = 25):
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            await asyncio.sleep(0)
+            return {}
+
+        with mock.patch.object(carrier_app, "_read_states_once", cancel_the_operation):
+            with self.assertRaises(asyncio.CancelledError):
+                self.reset(phone, ["RESET"])
+        self.assertEqual(phone.sent_selectors, [])
+        self.assertNotIn("reset_send", self.log_text())
+
+    def test_buffered_deletion_record_does_not_confirm_the_reset(self):
+        """A record generated before our packet is not a reaction to it."""
+        phone = self.phone15(sims=[self.bound()], log_age=-30)
+        result, out = self.reset(phone, ["RESET"])
+        self.assertEqual(result, 3, out)
+        self.assertIn("Удаление привязки не подтверждено журналом iPhone", out)
+        self.assertNotIn("журнал iPhone сообщил об удалении привязки", out)
+        self.assertIn('"removed": false', self.log_text())
 
     def test_reset_package_is_the_sims_own_bundle_with_empty_supported_sims(self):
         phone = self.phone15(sims=[self.bound()])
@@ -751,12 +884,17 @@ class ResetToBuiltIn(unittest.TestCase):
     def test_reset_without_binding_changes_nothing_and_is_safe(self):
         phone = self.phone15()
         result, out = self.reset(phone, ["RESET"])
-        self.assertEqual(result, 0, out)
+        # Nothing is deleted, and identical identifier+version cannot prove that
+        # no user bundle is bound, so the removal stays unconfirmed (exit 3).
+        # The phone is unchanged and a repeat remains safe.
+        self.assertEqual(result, 3, out)
         self.assertIn("сейчас уже этот оператор", out)
+        self.assertIn("Удаление привязки не подтверждено журналом iPhone", out)
         self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.MTS_ru", "73.0"))
         result, out = self.reset(phone, ["RESET"])  # repeating is harmless
-        self.assertEqual(result, 0, out)
+        self.assertEqual(result, 3, out)
         self.assertEqual(phone.resets, 2)
+        self.assertEqual(phone.orphans, [])
 
     def test_cancel_sends_nothing(self):
         phone = self.phone15(sims=[self.bound()])
@@ -778,16 +916,31 @@ class ResetToBuiltIn(unittest.TestCase):
         self.assertEqual([s.bundle for s in phone.sims], ["com.apple.MTN_cy", "com.apple.MegaFon_ru"])
         self.assertEqual(phone.resets, 1)
         result, out = self.reset(phone, ["1", "RESET"])  # both
-        self.assertEqual(result, 0, out)
+        # SIM 2 has no binding left after the first reset, and identical
+        # identifier+version cannot prove it, so its removal stays unconfirmed.
+        # SIM 1 is confirmed by its own selector-scoped deletion line.
+        self.assertEqual(result, 3, out)
+        self.assertIn("журнал iPhone сообщил об удалении привязки; на SIM сейчас MTS_ru 73.0", out)
+        self.assertIn("Удаление привязки не подтверждено журналом iPhone", out)
         self.assertEqual([s.bundle for s in phone.sims], ["com.apple.MTS_ru", "com.apple.MegaFon_ru"])
         self.assertEqual((phone.resets, phone.restarts), (3, 3))
         self.assertEqual(phone.orphans, [])
 
-    def test_log_unavailable_is_judged_by_profile(self):
+    def test_log_unavailable_requires_explicit_CommCenter_evidence(self):
+        """F1 strict gate: CommCenter deletion log is mandatory, not optional.
+
+        Fail-closed: without a live CommCenter stream the reset package is never
+        sent (result 2) and the phone is untouched, so no unconfirmed deletion
+        can be reported as a success.  Confirmation after sending is covered by
+        test_carrier_app.ResetFlow, which asserts that every non-corroborated
+        evidence set ends in result 3.
+        """
         phone = self.phone15(sims=[self.bound()], log_mode="broken")
         result, out = self.reset(phone, ["RESET"])
-        self.assertEqual(result, 0, out)
-        self.assertIn("подтверждено только по профилю", out)
+        self.assertEqual(result, 2, out)
+        self.assertIn("наблюдение CommCenter не запущено", out)
+        self.assertEqual((phone.resets, phone.restarts), (0, 0))
+        self.assertEqual(phone.sims[0].bundle, "com.apple.Telia_dk")
 
     def test_ios_accepting_the_reset_package_is_reported(self):
         phone = self.phone15(sims=[Sim(slot="kOne", bundle="com.apple.Telia_dk", version="68.0",

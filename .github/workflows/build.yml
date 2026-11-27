@@ -56,13 +56,23 @@ jobs:
           test "v$version" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != APP_VERSION $version"; exit 1; }
 
       - name: Tests
-        run: python -m unittest discover -s tests
+        run: |
+          python tools/check_test_discovery.py
+          python -m unittest discover -s tests -v > tests.log 2>&1 || { tail -60 tests.log; exit 1; }
+          tail -3 tests.log
 
       - name: Build binary (macOS, Linux)
         if: matrix.kind != 'windows'
         env:
           CARRIER_SELECTOR_TARGET_ARCH: ${{ matrix.arch }}
         run: python -m PyInstaller --noconfirm --clean --distpath dist --workpath build CarrierSelector.spec
+
+      - name: Verify macOS signature and record the hash
+        if: matrix.kind == 'mac'
+        run: |
+          file dist/CarrierSelector
+          codesign --verify --strict --verbose=4 dist/CarrierSelector
+          shasum -a 256 dist/CarrierSelector
 
       - name: Build Windows runtime
         if: matrix.kind == 'windows'
@@ -88,12 +98,21 @@ jobs:
           unzip -q "../${{ steps.package.outputs.archive }}"
           cd CarrierSelector*
           ${{ matrix.kind == 'windows' && 'sha256sum -c SHA256.txt' || 'shasum -a 256 -c SHA256.txt' }}
+          # The exit status is checked, not masked: a program that cannot start
+          # (missing runtime, broken archive, crash on input) must fail the
+          # build instead of passing on a leftover output file.
+          set +e
           if [ "${{ matrix.kind }}" = windows ]; then
-            printf '6\r\n\r\n5\r\n\r\n0\r\n\r\n' | cmd //c CarrierSelector.cmd > ../run.txt 2>&1 || true
+            printf '6\r\n\r\n5\r\n\r\n0\r\n\r\n' | cmd //c CarrierSelector.cmd > ../run.txt 2>&1
           else
-            printf '6\n\n5\n\n0\n' | ./CarrierSelector > ../run.txt 2>&1 || true
+            printf '6\n\n5\n\n0\n' | ./CarrierSelector > ../run.txt 2>&1
           fi
+          run_status=$?
+          set -e
           cat ../run.txt | tail -20
+          if [ "$run_status" -ne 0 ]; then
+            echo "the packaged program exited with status $run_status"; exit 1
+          fi
           grep -q "Беларусь — life" ../run.txt
           grep -q "Проверено профилей: .*все подписи Apple в порядке" ../run.txt
           grep -q "3. Вернуть профиль, встроенный в iOS" ../run.txt

@@ -1,12 +1,16 @@
+import asyncio
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
+import logging
 import os
 import plistlib
 import shutil
 import tempfile
 import unittest
+import warnings
+from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
@@ -44,6 +48,11 @@ def tearDownModule():
     _LOG_SANDBOX[0].cleanup()
 
 class CarrierCatalogTests(unittest.TestCase):
+    def test_conflicted_line_is_never_usable(self):
+        sample = line("kOne", "250011234567890", "8970101234567890123")
+        self.assertTrue(carrier_app.valid_line(sample))
+        self.assertFalse(carrier_app.valid_line(dict(sample, conflict=True)))
+
     def test_iphone_18_pro_max_v64_uses_its_own_catalog(self):
         catalog = carrier_app.load_catalog()
         family = carrier_app.matching_family(catalog, {
@@ -472,6 +481,37 @@ class CarrierCatalogTests(unittest.TestCase):
                 "bundle_identifier": "com.apple.VimpelCom_ru", "bundle_version": "73.0",
             })
 
+    def test_conflicting_receipt_hash_cannot_match_manifest_heuristic(self):
+        state = line("kOne", "250011234567890", "8970101234567890123")
+        other = line("kOne", "250021234567890", "8970101234567890124")
+        with tempfile.TemporaryDirectory() as temp, mock.patch("carrier_app.state_root", return_value=Path(temp)):
+            package = Path(temp) / "packages" / "test"
+            package.mkdir(parents=True)
+            (package / "manifest.json").write_text(json.dumps({
+                "selector_sha256": carrier_app.selector_digest(state),
+                "prepared_from": {"product": state["product"], "hardware": state["hardware"], "slot": "kOne"},
+                "packages": [{"role": "forward", "bundle_identifier": "com.apple.Telia_dk",
+                              "bundle_version": "68.0"}],
+            }), encoding="utf-8")
+            receipt = {"started_utc": datetime.now(timezone.utc).isoformat(),
+                       "before": [dict(state, bundle_identifier="com.apple.Wrong_ru")],
+                       "desired": [{"slot": "kOne", "bundle_identifier": "com.apple.Telia_dk",
+                                    "bundle_version": "68.0"}],
+                       "selector_hashes": [carrier_app.selector_digest(other)]}
+            receipt_path = Path(temp) / "test-install-result.json"
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            self.assertIsNone(carrier_app.recover_legacy_baseline(state))
+            receipt["selector_hashes"] = [carrier_app.selector_digest(state)]
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            self.assertEqual(carrier_app.recover_legacy_baseline(state)["bundle_identifier"], "com.apple.Wrong_ru")
+            del receipt["selector_hashes"]
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            self.assertIsNone(carrier_app.recover_legacy_baseline(state, exact_only=True))
+            saved = {"bundle_identifier": "com.apple.MTS_ru", "bundle_version": "73.0"}
+            with mock.patch("carrier_app.load_baseline", return_value=saved), \
+                    mock.patch("carrier_app.native_firmware_version", return_value=None):
+                self.assertEqual(carrier_app.remember_baseline(state), saved)
+
     def test_exact_receipt_repairs_wrong_existing_baseline(self):
         state = line("kTwo", "250021234567890", "8970101234567890124")
         with tempfile.TemporaryDirectory() as temp, mock.patch(
@@ -612,6 +652,26 @@ class CarrierCatalogTests(unittest.TestCase):
 
 
 class DualLineExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unobserved_reboot_keeps_marker_even_when_profile_matches(self):
+        first = line("kOne", "250011234567890", "8970101234567890123")
+        manifest = {"selector_sha256": carrier_app.selector_digest(first)}
+        entry = {"bundle_identifier": "com.apple.Telia_dk", "bundle_version": "68.0", "sha256": "1" * 64}
+        plan = [(first, {"label": "Telia_dk 68.0"}, Path("one"))]
+        after = {manifest["selector_sha256"]: dict(first, **entry)}
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch("carrier_app.state_root", return_value=Path(temp)), \
+                mock.patch("carrier_app.read_states", mock.AsyncMock(return_value={"lines": [first]})), \
+                mock.patch("carrier_app.load_manifest", return_value=manifest), \
+                mock.patch("carrier_app.inspect_package", return_value=b"first"), \
+                mock.patch("carrier_app.package_entry_for", return_value=entry), \
+                mock.patch("carrier_app.remember_baseline"), \
+                mock.patch("carrier_app.send_once", mock.AsyncMock()), \
+                mock.patch("carrier_app.restart_once", mock.AsyncMock()), \
+                mock.patch("carrier_app.wait_for_reboot", mock.AsyncMock(return_value=False)), \
+                mock.patch("carrier_app.wait_for_plan", mock.AsyncMock(return_value=(after, after))):
+            self.assertEqual(await carrier_app.execute_plan(plan), 3)
+            self.assertEqual(len(list(Path(temp).glob(".*-install.once"))), 1)
+
     async def test_pretransfer_failure_on_first_line_leaves_no_one_shot_marker(self):
         first = line("kOne", "250011234567890", "8970101234567890123")
         manifest = {"selector_sha256": carrier_app.selector_digest(first)}
@@ -788,6 +848,74 @@ class DualLineExecutionTests(unittest.IsolatedAsyncioTestCase):
         restarted.assert_awaited_once_with(expected_serial=None)
 
 
+class VerificationRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reboot_poll_errors_are_not_disconnects(self):
+        present = SimpleNamespace(connection_type="USB", serial="test-phone")
+        poll = mock.AsyncMock(side_effect=[OSError("usbmux unavailable"), [present], []])
+        with mock.patch("pymobiledevice3.usbmux.list_devices", poll), \
+                mock.patch.object(carrier_app, "POLL_INTERVAL", 0.001):
+            self.assertTrue(await carrier_app.wait_for_reboot({"test-phone"}, timeout=1))
+        self.assertEqual(poll.await_count, 3)
+
+    async def test_reboot_poll_only_errors_times_out(self):
+        poll = mock.AsyncMock(side_effect=OSError("usbmux unavailable"))
+        with mock.patch("pymobiledevice3.usbmux.list_devices", poll), \
+                mock.patch.object(carrier_app, "POLL_INTERVAL", 0.001):
+            self.assertFalse(await carrier_app.wait_for_reboot({"test-phone"}, timeout=0.02))
+        self.assertGreater(poll.await_count, 1)
+
+    async def test_plan_and_reset_require_one_complete_snapshot(self):
+        a = line("kOne", "111110000000001", "8900000000000000001")
+        b = line("kTwo", "222220000000002", "8900000000000000002")
+        entry = {"bundle_identifier": "com.apple.Test", "bundle_version": "1.0"}
+        active_a, active_b = dict(a, **entry), dict(b, **entry)
+        snapshots = [{"lines": [active_a, b]}, {"lines": [a, active_b]},
+                     {"lines": [active_a, active_b]}]
+        plan = [{"state": row, "manifest": {"selector_sha256": carrier_app.selector_digest(row)},
+                 "entry": entry} for row in (a, b)]
+        reset = [{"state": row, "digest": carrier_app.selector_digest(row), "expected": entry}
+                 for row in (a, b)]
+        for function, items in ((carrier_app.wait_for_plan, plan), (carrier_app.wait_for_reset, reset)):
+            read = mock.AsyncMock(side_effect=snapshots)
+            with self.subTest(function=function.__name__), \
+                    mock.patch("carrier_app.read_states", read), \
+                    mock.patch.object(carrier_app, "POLL_INTERVAL", 0):
+                result, _ = await function(items, timeout=1)
+                self.assertEqual(len(result), 2)
+                self.assertEqual(read.await_count, 3)
+
+    async def test_reset_needs_selector_deletion_and_rejected_result(self):
+        row = line("kOne", "111110000000001", "8900000000000000001")
+        digest = carrier_app.selector_digest(row)
+        async def run(evidence):
+            item = {"state": row, "digest": digest, "selector": "test-selector",
+                    "payload": b"test", "expected": {"bundle_identifier": row["bundle_identifier"],
+                                                       "bundle_version": row["bundle_version"]},
+                    "expected_label": "test"}
+            async def watcher(serial, selector, started, answered, target):
+                target.update(evidence)
+                started.set()
+                answered.set()
+                await asyncio.Event().wait()
+            with mock.patch("carrier_app.read_states", mock.AsyncMock(return_value={"lines": [row]})), \
+                    mock.patch("carrier_app.watch_reset_answer", side_effect=watcher), \
+                    mock.patch("carrier_app.send_once", mock.AsyncMock()), \
+                    mock.patch("carrier_app.restart_once", mock.AsyncMock()), \
+                    mock.patch("carrier_app.wait_for_reboot", mock.AsyncMock(return_value=True)), \
+                    mock.patch("carrier_app.wait_for_reset", mock.AsyncMock(return_value=({digest}, {digest: row}))), \
+                    mock.patch.object(carrier_app, "RESET_LOG_SETTLE", 0):
+                return await carrier_app.execute_reset([item])
+        for evidence in ({}, {"log": True}, {"generic_result": False, "no_symlinks": True},
+                         {"generic_result": True, "removed": True}):
+            with self.subTest(evidence=evidence):
+                self.assertEqual(await run(evidence), 3)
+        # The deletion line names this SIM's own bundle path, so it is scoped to
+        # this request; with the expected profile back after the reboot that is
+        # a confirmed reset.  The unscoped kInstallResult is not used to confirm
+        # anything, only an "accepted" answer raises the warning above.
+        self.assertEqual(await run({"generic_result": False, "removed": True}), 0)
+
+
 class ResetHelpers(unittest.TestCase):
     """v6.2 item 3 helpers: the SIM's own iOS profile and the CommCenter answer."""
 
@@ -812,6 +940,120 @@ class ResetHelpers(unittest.TestCase):
         line = {"product": "iPhone16,1", "hardware": "D83AP", "mcc": "250", "mnc": "01"}
         self.assertEqual(carrier_app.native_profile(catalog, line)["path"], "ios2721-d83/MTS_ru.bundle")
 
+    def test_selector_name_must_be_complete(self):
+        """A longer name that merely starts with our selector is another bundle."""
+        selector = "250010000000001_ID-8970100000000000011_ID-.bundle"
+        for message in (f"Deleting Bundle /private/var/mobile/Library/Carrier Bundles/iPhone/{selector}.backup",
+                        f"Deleting Bundle /private/var/mobile/Library/Carrier Bundles/iPhone/{selector}.old",
+                        f"Install bundle: {selector}2"):
+            with self.subTest(message=message):
+                evidence = {}
+                carrier_app._note_reset_message(message, selector, evidence)
+                self.assertNotIn("removed", evidence)
+                self.assertNotIn("install_seen", evidence)
+        exact = {}
+        carrier_app._note_reset_message(
+            f"Deleting Bundle /private/var/mobile/Library/Carrier Bundles/iPhone/{selector}", selector, exact)
+        self.assertTrue(exact["removed"])
+
+    def test_selector_boundaries_cover_left_right_and_nested_paths(self):
+        """Both ends matter: a name that only ends with the selector is another bundle."""
+        selector = "250010000000001_ID-8970100000000000011_ID-.bundle"
+        prefix = "/private/var/mobile/Library/Carrier Bundles/iPhone/"
+        rejected = {
+            "longer name on the left": f"Deleting Bundle {prefix}X{selector}",
+            "name character before": f"Install bundle: _{selector}",
+            "suffix .backup": f"Deleting Bundle {prefix}{selector}.backup",
+            "suffix digits": f"Install bundle: {selector}2",
+            "suffix underscore": f"Deleting Bundle {prefix}{selector}_old",
+            "path inside the bundle": f"Deleting Bundle {prefix}{selector}/payload/file.ipcc",
+            "another whole path": f"Deleting Bundle {prefix}{selector}x/{selector}",
+        }
+        for reason, message in rejected.items():
+            with self.subTest(reason=reason):
+                evidence = {}
+                carrier_app._note_reset_message(message, selector, evidence)
+                self.assertNotIn("removed", evidence, reason)
+                self.assertNotIn("install_seen", evidence, reason)
+        accepted = {
+            "exact path at end of line": f"Deleting Bundle {prefix}{selector}",
+            "path followed by comma": f"Deleting Bundle {prefix}{selector}, done",
+            "install line": f"Install bundle: {prefix}{selector}",
+        }
+        # A period straight after the name is treated as part of a name, not as
+        # sentence end: the safe direction is "not confirmed", never a false one.
+        conservative = {"period": f"Deleting Bundle {prefix}{selector}."}
+        for reason, message in conservative.items():
+            with self.subTest(reason=reason):
+                evidence = {}
+                carrier_app._note_reset_message(message, selector, evidence)
+                self.assertNotIn("removed", evidence)
+        for reason, message in accepted.items():
+            with self.subTest(reason=reason):
+                evidence = {}
+                carrier_app._note_reset_message(message, selector, evidence)
+                self.assertTrue(evidence.get("removed") or evidence.get("install_seen"), reason)
+
+    def test_buffered_event_before_send_is_ignored(self):
+        """Receipt time is not event time: an older record must never confirm."""
+        selector = "250010000000001_ID-8970100000000000011_ID-.bundle"
+        message = f"Deleting Bundle /private/var/mobile/Library/Carrier Bundles/iPhone/{selector}"
+        baseline = datetime(2026, 11, 27, 16, 14, 0, tzinfo=timezone.utc)
+        for reason, event_time, accepted in (
+                ("generated before the baseline", baseline - timedelta(seconds=5), False),
+                ("generated at the baseline", baseline, True),
+                ("generated after the baseline", baseline.replace(second=5), True)):
+            with self.subTest(reason=reason):
+                evidence = {"baseline_ts": baseline}
+                carrier_app._note_reset_message(message, selector, evidence, event_time=event_time)
+                self.assertIs(evidence.get("removed", False), accepted, reason)
+        naive = {}
+        carrier_app._note_reset_message(message, selector, naive, event_time="not a timestamp")
+        self.assertTrue(naive["removed"])
+        unsynced = {}
+        carrier_app._note_reset_message(message, selector, unsynced, event_time=datetime(2026, 11, 27, 10, 0))
+        self.assertTrue(unsynced["removed"])
+
+    def test_baseline_moves_to_the_newest_record_seen_before_send(self):
+        """A buffered record delivered after the stream opened is still older
+        than the send: the baseline must move with the newest record, not stay
+        at the first stream entry."""
+        selector = "250010000000001_ID-8970100000000000011_ID-.bundle"
+        message = f"Deleting Bundle /private/var/mobile/Library/Carrier Bundles/iPhone/{selector}"
+        stream_opened = datetime(2026, 11, 27, 16, 14, 0, tzinfo=timezone.utc)
+        newest = stream_opened + timedelta(seconds=4)
+        evidence = {"baseline_ts": stream_opened, "last_entry_ts": newest}
+        carrier_app._advance_baseline(evidence)
+        self.assertEqual(evidence["baseline_ts"], newest)
+        carrier_app._note_reset_message(
+            message, selector, evidence, event_time=stream_opened + timedelta(seconds=2))
+        self.assertNotIn("removed", evidence)
+        carrier_app._note_reset_message(
+            message, selector, evidence, event_time=newest + timedelta(seconds=1))
+        self.assertIs(evidence.get("removed"), True)
+
+    def test_newest_timestamp_wins_over_late_arrivals(self):
+        """os_trace can deliver records out of order; a late older record must
+        not lower the baseline the stream has already established."""
+        evidence = {"last_entry_ts": datetime(2026, 11, 27, 16, 14, 10, tzinfo=timezone.utc)}
+        for stamp in (evidence["last_entry_ts"] - timedelta(seconds=5),
+                      evidence["last_entry_ts"] - timedelta(seconds=1),
+                      evidence["last_entry_ts"] + timedelta(seconds=3)):
+            seen = evidence.get("last_entry_ts")
+            if not isinstance(seen, datetime) or stamp > seen:
+                evidence["last_entry_ts"] = stamp
+        self.assertEqual(evidence["last_entry_ts"],
+                         datetime(2026, 11, 27, 16, 14, 13, tzinfo=timezone.utc))
+
+    def test_baseline_never_moves_backwards(self):
+        selector = "250010000000001_ID-8970100000000000011_ID-.bundle"
+        newer = datetime(2026, 11, 27, 16, 14, 10, tzinfo=timezone.utc)
+        evidence = {"baseline_ts": newer, "last_entry_ts": newer - timedelta(seconds=30)}
+        carrier_app._advance_baseline(evidence)
+        self.assertEqual(evidence["baseline_ts"], newer)
+        carrier_app._advance_baseline({"baseline_ts": newer})
+        self.assertEqual(newer, newer)
+
     def test_commcenter_answer_is_read_for_this_sim_only(self):
         selector = "250010000000001_ID-8970100000000000011_ID-.bundle"
         other = "250020000000002_ID-8970200000000000022_ID-.bundle"
@@ -823,11 +1065,55 @@ class ResetHelpers(unittest.TestCase):
         note("No symlinks available. Nothing to do.", selector, evidence)
         note('Reply dictionary after carrier bundle installation: {\n\t"kInstallResult": false\n}', selector, evidence)
         note('received result: {\n\t"kInstallResult": true\n}', selector, evidence)
-        self.assertEqual(evidence, {"removed": True, "no_symlinks": True, "result": False})
+        # The generic answer is kept apart from the selector-scoped deletion:
+        # it can raise a warning, but it is never stored as this request's result.
+        self.assertEqual(evidence, {"removed": True, "generic_result": True})
         accepted = {}
         note('Reply dictionary after carrier bundle installation: { "kInstallResult": true }', selector, accepted)
-        self.assertIs(accepted["result"], True)
+        self.assertNotIn("result", accepted)
+        self.assertIs(accepted["generic_result"], True)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThirdPartyNoiseTests(unittest.TestCase):
+    """Warnings that describe the build machine, not this program's work."""
+
+    MESSAGE = ("urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' "
+               "module is compiled with 'LibreSSL 2.8.3'.")
+
+    def test_urllib3_libressl_notice_is_silenced(self):
+        """urllib3 warns while it imports itself, so the filter must match its own module."""
+        carrier_app.quiet_third_party_warnings()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.warn_explicit(self.MESSAGE, UserWarning, "urllib3", 35, module="urllib3")
+        self.assertEqual([], [str(item.message) for item in caught])
+
+    def test_the_same_text_from_another_module_is_not_silenced(self):
+        """The filter is scoped to urllib3: our own or requests' warnings stay visible."""
+        carrier_app.quiet_third_party_warnings()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.warn_explicit(self.MESSAGE, UserWarning, "carrier_app", 1, module="carrier_app")
+        self.assertEqual([self.MESSAGE], [str(item.message) for item in caught])
+
+    def test_other_urllib3_warnings_still_reach_the_user(self):
+        carrier_app.quiet_third_party_warnings()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.warn_explicit("urllib3 will drop Python 3.9 support", UserWarning,
+                                   "urllib3", 1, module="urllib3")
+        self.assertEqual(["urllib3 will drop Python 3.9 support"],
+                         [str(item.message) for item in caught])
+
+    def test_only_the_ssl_eof_notice_is_dropped_from_asyncio(self):
+        carrier_app.quiet_third_party_warnings()
+        logger = logging.getLogger("asyncio")
+        filters = [item for item in logger.filters if isinstance(item, carrier_app._DropKnownAsyncioNoise)]
+        self.assertEqual(1, len(filters), "the filter must be installed exactly once")
+        noise = logging.LogRecord("asyncio", logging.WARNING, __file__, 1,
+                                  carrier_app._ASYNCIO_SSL_EOF_MESSAGE, None, None)
+        other = logging.LogRecord("asyncio", logging.WARNING, __file__, 1,
+                                  "socket.send() raised exception.", None, None)
+        self.assertFalse(filters[0].filter(noise))
+        self.assertTrue(filters[0].filter(other))

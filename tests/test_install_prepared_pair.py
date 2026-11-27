@@ -1,5 +1,8 @@
+import contextlib
 import hashlib
+import io
 import json
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -7,6 +10,7 @@ from unittest import mock
 from pymobiledevice3.exceptions import ConnectionTerminatedError, DeviceNotFoundError
 
 from tools.build_selector_ipcc import BuildError, normalized_selector
+from tools import install_prepared_pair
 from tools.install_prepared_pair import (
     InstallResultUnknownError, PreTransferConnectionError, RestartResultUnknownError,
     check_state, restart_once, safe_state, send_once, version_tuple,
@@ -171,6 +175,65 @@ class SendOnceReconnectTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch("pymobiledevice3.services.installation_proxy.InstallationProxyService", Service):
             await send_once(b"ipcc", expected_serial="phone")
         installed.assert_awaited_once_with(b"ipcc")
+
+    async def test_only_the_install_progress_bar_is_replaced(self):
+        """installd reports no PercentComplete for a carrier bundle, so the bar
+        of pymobiledevice3 would sit at 0 % through a successful install.  Only
+        that bar object is replaced: stderr and logging stay live."""
+        candidate = SimpleNamespace(connection_type="USB", serial="phone")
+        phone = SimpleNamespace(close=mock.AsyncMock())
+        from pymobiledevice3.progress import ProgressBar as RealBar
+        from pymobiledevice3.services import installation_proxy
+        seen = []
+
+        class Service:
+            def __init__(self, _phone):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def install_from_bytes(self, _payload, *_args, **_kwargs):
+                seen.append(installation_proxy.ProgressBar)
+                print("installd: application verified", file=sys.stderr)
+
+        captured = io.StringIO()
+        with mock.patch("pymobiledevice3.usbmux.list_devices", mock.AsyncMock(return_value=[candidate])), \
+                mock.patch("pymobiledevice3.lockdown.create_using_usbmux", mock.AsyncMock(return_value=phone)), \
+                mock.patch("pymobiledevice3.services.installation_proxy.InstallationProxyService", Service), \
+                contextlib.redirect_stderr(captured):
+            await send_once(b"ipcc", expected_serial="phone")
+        self.assertIsNot(seen[0], RealBar, "the bar of installation_proxy must be replaced")
+        self.assertIn("installd: application verified", captured.getvalue(),
+                      "real stderr output must survive")
+        self.assertIs(installation_proxy.ProgressBar, RealBar, "the original bar must be restored")
+
+    def test_silent_bar_draws_nothing_and_keeps_the_bar_api(self):
+        from pymobiledevice3.progress import ProgressBar as RealBar
+        from pymobiledevice3.services import installation_proxy
+
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured), \
+                install_prepared_pair._without_install_progress_bar():
+            with installation_proxy.ProgressBar(total=100, desc="install") as bar:
+                bar.n = 40
+                bar.update(12)
+                self.assertEqual(52.0, bar.n)
+            bar.close()
+        self.assertEqual("", captured.getvalue())
+        self.assertIs(installation_proxy.ProgressBar, RealBar)
+
+    def test_progress_bar_is_restored_when_the_install_raises(self):
+        from pymobiledevice3.progress import ProgressBar as RealBar
+        from pymobiledevice3.services import installation_proxy
+
+        with self.assertRaises(RuntimeError):
+            with install_prepared_pair._without_install_progress_bar():
+                raise RuntimeError("boom")
+        self.assertIs(installation_proxy.ProgressBar, RealBar)
 
 
 class RestartReconnectTests(unittest.IsolatedAsyncioTestCase):

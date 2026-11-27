@@ -1,15 +1,15 @@
-CarrierSelector v.6.5.1 — версия на чистом Python (macOS, Windows, Linux)
+CarrierSelector v.6.5.2 — версия на чистом Python (macOS, Windows, Linux)
 =====================================================================
 
 Это та же программа, что и в сборках для macOS, Windows и Linux, но без
 встроенного Python: только исходный код, полный каталог профилей и один
 универсальный запуск start.py. Работает на любой системе, где есть
-Python 3.10 или новее, — в том числе на Mac с любым процессором, на Windows
+Python 3.12 или новее, — в том числе на Mac с любым процессором, на Windows
 ARM и на Linux ARM (например, Raspberry Pi).
 
 ЧТО НУЖНО
 
-  • Python 3.10 или новее (рекомендуется 3.12–3.14):
+  • Python 3.12 или новее:
       macOS   — установщик с https://www.python.org/downloads/
                 (встроенный в macOS python3 версии 3.9 не подходит);
       Windows — установщик с https://www.python.org/downloads/,

@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.12", "3.14"]
+        python: ["3.12", "3.13", "3.14"]
     env:
       PYTHONUTF8: "1"
       PYTHONPATH: ${{ github.workspace }}
@@ -27,17 +27,40 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Cache Apple carrier catalog
-        uses: actions/cache@v4
-        with:
-          path: embedded_catalog
-          key: catalog-${{ hashFiles('tools/fetch_catalog.py') }}
-
       - name: Install dependencies
-        run: python -m pip install -r python_assets/requirements.txt
+        run: python -m pip install -r python_assets/requirements.txt packaging
 
-      - name: Download catalog
-        run: python tools/fetch_catalog.py
+      - name: Verify installed dependency versions
+        shell: bash
+        run: |
+          python --version > dependency-versions.log 2>&1
+          python -m pip freeze >> dependency-versions.log
+          python -m pip check >> dependency-versions.log 2>&1
+          python -c 'from importlib.metadata import version; from packaging.version import Version; p=version("pymobiledevice3"); c=Version(version("cryptography")); assert p == "11.49.1", p; assert c >= Version("43.0.0") and not c.is_prerelease, str(c); print("pymobiledevice3", p, "cryptography", c, "packaging", version("packaging"))' >> dependency-versions.log
+          cat dependency-versions.log
+
+      - name: Download and verify catalog
+        run: python tools/fetch_catalog.py --force
 
       - name: Run tests (no iPhone needed)
-        run: python -m unittest discover -s tests -v
+        shell: bash
+        run: |
+          set +e
+          python -m unittest discover -s tests -v > test-results.log 2>&1
+          test_exit_code=$?
+          set -e
+          cat test-results.log
+          if [ "$test_exit_code" -ne 0 ]; then
+            exit "$test_exit_code"
+          fi
+          python tools/check_test_discovery.py
+
+      - name: Upload test and dependency logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.os }}-py${{ matrix.python }}
+          path: |
+            dependency-versions.log
+            test-results.log
+          if-no-files-found: warn

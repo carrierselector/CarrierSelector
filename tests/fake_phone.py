@@ -18,6 +18,7 @@ import io
 import plistlib
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -94,6 +95,10 @@ class FakePhone:
     # CommCenter live log (os_trace relay): "ok", "broken" (service fails), "silent".
     log_mode: str = "ok"
     log_lines: list[str] = field(default_factory=list)
+    # Age of the log records in seconds: negative values model records that the
+    # device generated before our packet but delivered later (buffered stream).
+    log_age: float = 0.0
+    log_times: list[datetime] = field(default_factory=list)
     # Reset packages (empty SupportedSIMs) received, and how iOS answers them:
     # "reject" (real iOS 27.2.1) or "accept" (a hypothetical future iOS).
     reset_answer: str = "reject"
@@ -238,15 +243,18 @@ class FakePhone:
             self._log(f"[cb.bun] Attempting to remove the bundle {path} from the system")
             self._log("[cb.bun] Deleting Symlink <private>")
             self._log(f"[cb.bun] Deleting Bundle {path}")
-        self._log("[cb.install] No symlinks available. Nothing to do.")
-        self._log(f"[cb.bun] Deleting Bundle {path}")
+        else:
+            # Nothing was bound to this SIM: iOS reports nothing to remove.
+            self._log("[cb.install] No symlinks available. Nothing to do.")
         self._log('[cb.server] Reply dictionary after carrier bundle installation: {\n\t"kInstallResult": false\n}')
         if target is not None:
             self.pending[selector] = target.system  # built-in profile after the reboot
 
-    def _log(self, message: str) -> None:
+    def _log(self, message: str, age: float | None = None) -> None:
         if self.log_mode == "ok":
+            offset = self.log_age if age is None else age
             self.log_lines.append(message)
+            self.log_times.append(datetime.now() + timedelta(seconds=offset))
 
     def os_trace(self, lockdown):
         phone = self
@@ -265,10 +273,19 @@ class FakePhone:
 
             async def syslog(self, pid=-1, **kwargs):
                 position = len(phone.log_lines)
+                # A real os_trace stream delivers events continuously, so the
+                # caller sees the stream is live before anything is installed.
+                # Without this first entry the pull-only fake would stay silent
+                # and the reset would (correctly) never signal readiness.
+                # The stream itself is live: its own marker is always "now".
+                yield SimpleNamespace(message=f"os_trace: stream opened for pid {pid}",
+                                      timestamp=datetime.now())
                 while True:
                     while position < len(phone.log_lines):
                         position += 1
-                        yield SimpleNamespace(message=phone.log_lines[position - 1])
+                        stamp = (phone.log_times[position - 1] if position <= len(phone.log_times)
+                                 else datetime.now())
+                        yield SimpleNamespace(message=phone.log_lines[position - 1], timestamp=stamp)
                     await asyncio.sleep(0.002)
 
         return Service()

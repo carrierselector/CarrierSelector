@@ -9,6 +9,8 @@
 *.zip
 *.7z
 *.ipcc
+# ...unless they are the disposable synthetic fixtures the tests need
+!tests/fixtures/**/*.ipcc
 
 # Runtime data and diagnostics (may contain device information)
 /logs/
@@ -21,6 +23,7 @@ phone-state-*.json
 __pycache__/
 *.pyc
 .venv/
+/test_venv/
 .runtime*/
 .pyinstaller-cache*/
 

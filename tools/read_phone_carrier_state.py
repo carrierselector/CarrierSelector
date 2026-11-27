@@ -13,7 +13,6 @@ import contextlib
 import json
 import os
 import re
-import stat
 import sys
 from pathlib import Path
 
@@ -144,6 +143,8 @@ async def read_states() -> dict[str, object]:
             imsi = str(row.get(IMSI_KEY) or "")
             iccid = normalize_iccid(row.get(ICCID_KEY) or row.get("IntegratedCircuitCardIdentifier"))
             identity_from = "row"
+            identity_conflict = False
+            conflict_reason = ""
             if not (imsi and iccid):
                 if len(rows) == 1 and second:
                     # One active line reported as kTwo (typical for eSIM-only
@@ -151,8 +152,10 @@ async def read_states() -> dict[str, object]:
                     # here: on some phones the root keys belong to this line
                     # (v5.4 behaviour, confirmed on iPhone 18 Pro Max US), on
                     # others the "2" keys do (v5.5 behaviour).  Pick the set
-                    # whose IMSI belongs to this row's MCC/MNC; if both or
-                    # neither match, keep the v5.4 order that worked.
+                    # whose IMSI belongs to this row's MCC/MNC.  If both sets
+                    # match or neither does, the line is undecidable: D2 keeps
+                    # it unusable rather than guessing, so no package can be
+                    # prepared for the wrong SIM.
                     order = ["root", "second"]
                 elif second:
                     order = ["second"]
@@ -161,16 +164,27 @@ async def read_states() -> dict[str, object]:
                 candidates = []
                 for name in order:
                     cand_imsi, cand_iccid = await source(name)
-                    if imsi and cand_imsi and cand_imsi != imsi:
-                        continue  # the row's own IMSI decides which set is ours
-                    if cand_imsi or cand_iccid:
+                    if ((imsi and cand_imsi and cand_imsi != imsi)
+                            or (iccid and cand_iccid and cand_iccid != iccid)):
+                        identity_conflict = True
+                        continue
+                    shared = (imsi and cand_imsi == imsi) or (iccid and cand_iccid == iccid)
+                    if (imsi or iccid) and not shared:
+                        continue
+                    if cand_imsi and cand_iccid:
                         candidates.append((name, cand_imsi, cand_iccid))
                 matching = [item for item in candidates if imsi_matches_plmn(item[1], mcc, mnc)]
-                chosen = (matching or candidates or [None])[0]
+                options = matching or candidates
+                pairs = {(item[1], item[2]) for item in options}
+                chosen = options[0] if len(pairs) == 1 else None
                 if chosen is not None:
                     identity_from = chosen[0]
                     imsi = imsi or chosen[1]
                     iccid = iccid or chosen[2]
+                    identity_conflict = False
+                elif len(pairs) > 1:
+                    identity_conflict = True
+                    conflict_reason = "ambiguous"
             gid1 = row.get("GID1") or fallback.get("GID1")
             if not gid1 and len(rows) == 1:
                 try:
@@ -188,6 +202,8 @@ async def read_states() -> dict[str, object]:
                 "iccid": iccid,
                 "gid1": normalize_gid1(gid1),
                 "identity_source": identity_from,
+                "conflict": identity_conflict,
+                "conflict_reason": conflict_reason,
             })
         # Two lines must never share one selector: that would mean an
         # identifier was attributed to the wrong slot.  Hide such data rather
@@ -201,6 +217,7 @@ async def read_states() -> dict[str, object]:
             if seen.get((str(line["imsi"]), str(line["iccid"])), 0) > 1:
                 line["imsi"], line["iccid"] = "", ""
                 line["conflict"] = True
+                line["conflict_reason"] = "duplicate"
         return {**common, "lines": lines}
     finally:
         with contextlib.suppress(Exception):
@@ -236,8 +253,11 @@ def main() -> int:
             args.output.parent.mkdir(parents=True, exist_ok=True)
         else:
             args.output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        args.output.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-        os.chmod(args.output, stat.S_IRUSR | stat.S_IWUSR)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(args.output, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2)
+            handle.write("\n")
     except Exception as exc:
         message = re.sub(r"[0-9]{12,}", "<private identifier>", str(exc))
         print(f"error: {type(exc).__name__}: {message}", file=sys.stderr)

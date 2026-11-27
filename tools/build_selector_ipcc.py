@@ -389,6 +389,8 @@ def build_pair(args: argparse.Namespace) -> int:
         if args.imsi is None or args.iccid is None:
             raise BuildError("provide --state-json or both --imsi and --iccid")
         imsi, iccid, gid1 = args.imsi, args.iccid, args.gid1
+    if gid1 and gid1.strip():
+        raise BuildError("GID1 packages are not supported by the installer; no package was created")
     selector = normalized_selector(imsi, iccid, gid1)
     output = args.output.resolve()
     if output.exists():

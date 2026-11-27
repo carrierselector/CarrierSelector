@@ -14,24 +14,27 @@ import asyncio
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 import plistlib
 import re
 import stat
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
+from collections.abc import Iterator
 
 from pymobiledevice3.exceptions import (
     AppInstallError, DeviceNotFoundError, PyMobileDevice3Exception,
 )
 
 if __package__:
-    from tools.build_selector_ipcc import BuildError, make_private_dir, normalized_selector
+    from tools.build_selector_ipcc import BuildError, make_private_dir, normalized_selector, verify_apple_signatures
     from tools.read_phone_carrier_state import read_state
 else:
-    from build_selector_ipcc import BuildError, make_private_dir, normalized_selector
+    from build_selector_ipcc import BuildError, make_private_dir, normalized_selector, verify_apple_signatures
     from read_phone_carrier_state import read_state
 
 
@@ -41,6 +44,7 @@ DIRECTIONS = ("forward", "revert")
 CONNECT_TIMEOUT = 75
 RESTART_CONNECT_TIMEOUT = 90
 CONNECT_RETRY_DELAY = 2
+VERIFY_POLL_INTERVAL = 3
 
 
 class PreTransferConnectionError(BuildError):
@@ -121,17 +125,25 @@ def inspect_package(pair: Path, direction: str, manifest: dict[str, object]) -> 
     payload = path.read_bytes()
     if sha256(payload) != package_entry.get("sha256"):
         raise BuildError(f"prepared package digest changed: {filename}")
-    with zipfile.ZipFile(path) as archive:
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         names = archive.namelist()
+        if len(names) != len(set(names)):
+            raise BuildError("prepared package has duplicate ZIP entries")
         if not names or not names[0].startswith("Payload/") or not names[0].endswith(".bundle/"):
             raise BuildError("prepared package has an invalid outer directory")
         root = names[0]
         if any(not name.startswith(root) for name in names):
             raise BuildError("prepared package contains data outside its selector directory")
+        if any(part in (".", "..", "") for name in names[1:]
+               for part in name[len(root):].rstrip("/").split("/")):
+            raise BuildError("prepared package has an unsafe ZIP entry")
         selector = root.removeprefix("Payload/").removesuffix("/")
         if sha256(selector.encode("utf-8")) != manifest.get("selector_sha256"):
             raise BuildError("prepared package selector does not match its manifest")
         info = plistlib.loads(archive.read(root + "Info.plist"))
+        files = {name[len(root):]: archive.read(name) for name in names
+                 if name.startswith(root) and not name.endswith("/")}
+        verify_apple_signatures(files)
     if (info.get("CFBundleIdentifier") != expected_identifier
             or info.get("CFBundleVersion") != package_entry.get("bundle_version")):
         raise BuildError("prepared package has an unexpected carrier identity/version")
@@ -179,6 +191,50 @@ def safe_state(state: dict[str, object]) -> dict[str, object]:
     return {key: state.get(key) for key in (
         "product", "hardware", "version", "build", "bundle_identifier", "bundle_version"
     )}
+
+
+class _SilentBar:
+    """Stand-in for pymobiledevice3.progress.ProgressBar that draws nothing.
+
+    Only installation_proxy's bar is replaced: sys.stderr, logging and every
+    other progress bar stay live, so a real diagnostic is never swallowed.
+    """
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        self._n = 0.0
+
+    @property
+    def n(self) -> float:
+        return self._n
+
+    @n.setter
+    def n(self, value: float) -> None:
+        self._n = float(value)
+
+    def update(self, amount: float = 1) -> None:
+        self._n += amount
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> "_SilentBar":
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+
+@contextlib.contextmanager
+def _without_install_progress_bar() -> Iterator[None]:
+    """Hide the "0 %" bar of one installation_proxy install (see send_once)."""
+    from pymobiledevice3.services import installation_proxy
+
+    original = installation_proxy.ProgressBar
+    installation_proxy.ProgressBar = _SilentBar
+    try:
+        yield
+    finally:
+        installation_proxy.ProgressBar = original
 
 
 async def send_once(payload: bytes, expected_serial: str | None = None) -> None:
@@ -229,7 +285,15 @@ async def send_once(payload: bytes, expected_serial: str | None = None) -> None:
     try:
         async with InstallationProxyService(device) as service:
             transfer_started = True
-            await asyncio.wait_for(service.install_from_bytes(payload), 75)
+            # pymobiledevice3 draws a rich progress bar for installation_proxy.
+            # installd reports PercentComplete for apps, but not for a carrier
+            # bundle: the bar stays at "0 %" through a successful install and
+            # reads like a hang.  Only that bar object is replaced, so stderr,
+            # logging and any real diagnostic stay untouched.  The bar is never
+            # the result: the outcome comes from the iPhone journal and the
+            # state of the SIM, read after the restart.
+            with _without_install_progress_bar():
+                await asyncio.wait_for(service.install_from_bytes(payload), 75)
             transfer_completed = True
     except Exception as exc:
         if transfer_completed:
@@ -324,24 +388,51 @@ async def wait_for_verified_state(
     manifest: dict[str, object],
     desired_identifier: str,
     desired_version: str,
+    expected_serial: str | None = None,
 ) -> dict[str, object] | None:
-    deadline = asyncio.get_running_loop().time() + args.verify_timeout
-    while asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(3)
+    from pymobiledevice3.usbmux import list_devices
+
+    if not expected_serial:
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + args.verify_timeout
+    disconnected = False
+    while loop.time() < deadline:
         try:
-            state = await asyncio.wait_for(read_state(args.slot), 20)
-            check_state(state, manifest, args.direction)
-            if (state.get("bundle_identifier") == desired_identifier
-                    and version_tuple(state.get("bundle_version")) >= version_tuple(desired_version)):
-                return state
+            remaining = deadline - loop.time()
+            devices = await asyncio.wait_for(list_devices(), min(10, remaining))
+            present = any(getattr(device, "connection_type", "") == "USB"
+                          and str(getattr(device, "serial", "")) == expected_serial for device in devices)
+            if not present:
+                disconnected = True
+            elif disconnected:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                state = await asyncio.wait_for(read_state(args.slot), min(20, remaining))
+                if str(state.get("udid", "")) == expected_serial:
+                    check_state(state, manifest, args.direction)
+                    if (state.get("bundle_identifier") == desired_identifier
+                            and version_tuple(state.get("bundle_version")) >= version_tuple(desired_version)):
+                        return state
         except (BuildError, OSError, asyncio.TimeoutError, RuntimeError, PyMobileDevice3Exception):
-            continue
+            pass
+        await asyncio.sleep(min(VERIFY_POLL_INTERVAL, max(0, deadline - loop.time())))
     return None
 
 
 def write_receipt(path: Path, receipt: dict[str, object]) -> None:
-    path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    data = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+    fd, name = tempfile.mkstemp(prefix=".receipt-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -391,7 +482,11 @@ async def run(args: argparse.Namespace) -> int:
         raise BuildError("one-shot marker already exists; inspect phone state before any retry")
     marker.write_text("One IPCC send attempted; do not retry blindly.\n", encoding="utf-8")
     os.chmod(marker, stat.S_IRUSR | stat.S_IWUSR)
-    await send_once(payload, expected_serial=str(state.get("udid", "")) or None)
+    try:
+        await send_once(payload, expected_serial=str(state.get("udid", "")) or None)
+    except (InstallRejectedError, PreTransferConnectionError):
+        marker.unlink(missing_ok=True)
+        raise
     if args.command == "install":
         print("Installation proxy reported completion. No reboot was requested; reboot the phone manually once.")
         return 0
@@ -412,7 +507,8 @@ async def run(args: argparse.Namespace) -> int:
     receipt["phase"] = "restart_requested"
     write_receipt(receipt_path, receipt)
     print("Waiting for the same phone and carrier state after reboot...")
-    after = await wait_for_verified_state(args, manifest, desired_identifier, desired_version)
+    after = await wait_for_verified_state(args, manifest, desired_identifier, desired_version,
+                                          expected_serial=str(state.get("udid", "")) or None)
     if after is None:
         receipt["phase"] = "unconfirmed_after_restart"
         receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()
