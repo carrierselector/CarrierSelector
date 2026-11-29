@@ -2280,6 +2280,8 @@ class WinPtyBackendTests(unittest.TestCase):
         term.diagnostics = []
         term.transport_error = ""
         term._closed = False
+        term._exit_status = None
+        term.pid = 0
         term._proc = Broken()
         term._stop = threading.Event()
         term._stop.set()

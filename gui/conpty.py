@@ -716,16 +716,43 @@ class WinPty:
             self.diagnostics.append(f"resize: {exc!r}")
             return False
 
+    def _native_exit_code(self):
+        """Код возврата берётся у Windows: библиотека отдаёт его не всегда.
+
+        isalive()/exitstatus после завершения клиента могут остаться
+        неопределёнными, и окно никогда не узнало бы о выходе.
+        """
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False,
+                                      int(self.pid))
+        if not handle:
+            return None
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None
+            if code.value == STILL_ACTIVE:
+                return None
+            return int(code.value)
+        finally:
+            kernel32.CloseHandle(handle)
+
     def poll(self):
         """Только настоящий код выхода; сбой опроса не выдаётся за успех."""
         if self._exit_status is not None:
             return self._exit_status
+        status = self._native_exit_code()
+        if status is not None:
+            self._exit_status = status
+            return status
         try:
             if self._proc.isalive():
                 return None
             status = self._proc.exitstatus
-            if status is None:
-                status = self._proc.wait()
         except (EOFError, OSError, ValueError) as exc:
             self.transport_error = repr(exc)
             self.diagnostics.append(f"poll: {exc!r}")
