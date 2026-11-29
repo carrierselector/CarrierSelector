@@ -1,10 +1,7 @@
-# Финальный CI для четырёх платформ (v6.5.2).
-# Установка: скопировать в .github/workflows/gui-ci.yml вместе с release.yml
-# одним коммитом (release.yml переиспользует этот файл по пути
-# ./.github/workflows/gui-ci.yml, поэтому по отдельности они не работают).
-# Push и первый запуск — только после согласования владельцем.
-# Окно: macOS arm64/Intel и Linux (POSIX PTY), Windows — ConPTY плюс отдельный
-# консольный бинарник CarrierSelector-cli.exe.
+# Тесты и сборка для четырёх платформ (v6.5.2).
+# macOS arm64/Intel и Linux работают через POSIX PTY, Windows — через ConPTY
+# плюс отдельный консольный бинарник CarrierSelector-cli.exe.
+# Этот же файл переиспользует release.yml.
 name: CarrierSelector GUI
 
 on:

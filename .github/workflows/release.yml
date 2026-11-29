@@ -1,8 +1,6 @@
-# Финальный релизный workflow (v6.5.2).
-# Установка: скопировать в .github/workflows/release.yml вместе с gui-ci.yml и
-# acceptance.yml одним коммитом — задания build и accept ссылаются на них.
-# Запускается только по тегу v* или вручную. Публикация — черновиком: тег, push
-# и запуск выполняются только после согласования владельцем.
+# Полный прогон: тесты и сборка четырёх платформ, приёмка пользовательских ZIP
+# и общий файл SHA256SUMS.txt. Запускается вручную; публикация релиза
+# выполняется владельцем отдельно.
 name: CarrierSelector release
 
 on:
@@ -22,13 +20,11 @@ jobs:
     # зависимости, CLI, обе темы и окно на каждой из четырёх платформ.
     uses: ./.github/workflows/acceptance.yml
 
-  publish:
-    name: Draft release
+  checksums:
+    name: SHA256SUMS.txt
     needs: [build, accept]
     runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/')
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts

@@ -1,6 +1,5 @@
 # Приёмочные испытания пользовательских ZIP-дистрибутивов (v6.5.2).
-# Установка: скопировать в .github/workflows/acceptance.yml. Запуск — вручную
-# или вызовом из release.yml; push и первый запуск только после согласования.
+# Запуск — вручную или вызовом из release.yml.
 # Проверяется именно распакованный ZIP, который получит пользователь, а не
 # исходное дерево: структура, права, подпись, SHA256.txt, полнота каталога,
 # зависимости, CLI с меню, интерактивный ввод, обе темы, открытие окна.
@@ -98,6 +97,39 @@ jobs:
           "$PY" packaging/make_zip.py "${{ matrix.source }}" \
             --label "${{ matrix.title }}" --kind "${{ matrix.kind }}" --out out
           ls -l out
+      - name: Check the ZIP carries no development materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(ls gui/out/*.zip | head -1)
+          python - "$archive" <<'PY'
+          import re
+          import sys
+          import zipfile
+
+          archive = sys.argv[1]
+          forbidden_dirs = ("_preview/", "release/", "reviews/", "tests/", "ci/")
+          forbidden_words = re.compile(
+              r"\b(DeepSeek|Codex|Kimi|ChatGPT|Copilot|TASK_ID)\b", re.IGNORECASE)
+          with zipfile.ZipFile(archive) as z:
+              names = z.namelist()
+              bad_paths = [n for n in names
+                           if any(part in n for part in forbidden_dirs)]
+              readmes = [n for n in names if n.endswith("README.txt")]
+              bad_words = []
+              for name in readmes:
+                  text = z.read(name).decode("utf-8", "replace")
+                  for match in forbidden_words.finditer(text):
+                      bad_words.append(f"{name}: {match.group(0)}")
+          if bad_paths:
+              print("в архиве служебные каталоги:", bad_paths[:5])
+              sys.exit(1)
+          if bad_words:
+              print("в README внутренние обозначения:", bad_words[:5])
+              sys.exit(1)
+          print(f"посторонних каталогов нет, README чист: {len(names)} записей, "
+                f"{len(readmes)} README")
+          PY
       - name: Accept the extracted distribution
         shell: bash
         run: |
