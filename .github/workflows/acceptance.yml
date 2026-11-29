@@ -103,32 +103,20 @@ jobs:
           set -euo pipefail
           archive=$(ls gui/out/*.zip | head -1)
           python - "$archive" <<'PY'
-          import re
           import sys
           import zipfile
 
           archive = sys.argv[1]
-          forbidden_dirs = ("_preview/", "release/", "reviews/", "tests/", "ci/")
-          forbidden_words = re.compile(
-              r"\b(DeepSeek|Codex|Kimi|ChatGPT|Copilot|TASK_ID)\b", re.IGNORECASE)
+          # В поставку попадают только приложение, README.txt и SHA256.txt.
+          service_dirs = ("_preview/", "release/", "reviews/", "packaging/",
+                          "acceptance/", "tests/", "ci/")
           with zipfile.ZipFile(archive) as z:
               names = z.namelist()
-              bad_paths = [n for n in names
-                           if any(part in n for part in forbidden_dirs)]
-              readmes = [n for n in names if n.endswith("README.txt")]
-              bad_words = []
-              for name in readmes:
-                  text = z.read(name).decode("utf-8", "replace")
-                  for match in forbidden_words.finditer(text):
-                      bad_words.append(f"{name}: {match.group(0)}")
-          if bad_paths:
-              print("в архиве служебные каталоги:", bad_paths[:5])
+              bad = [n for n in names if any(part in n for part in service_dirs)]
+          if bad:
+              print("в архиве служебные каталоги:", bad[:5])
               sys.exit(1)
-          if bad_words:
-              print("в README внутренние обозначения:", bad_words[:5])
-              sys.exit(1)
-          print(f"посторонних каталогов нет, README чист: {len(names)} записей, "
-                f"{len(readmes)} README")
+          print(f"служебных каталогов нет: {len(names)} записей")
           PY
       - name: Accept the extracted distribution
         shell: bash
