@@ -16,7 +16,7 @@ export CS_SOURCE_SNAPSHOT="${CS_SOURCE_SNAPSHOT:-${TMPDIR:-/tmp}/cs-build-source
 # `packaging/verify_dist.py` (локально) и CI после упаковки архива.
 # Проверяется и собирается один и тот же каталог: путь приводится к абсолютному
 # и экспортируется, spec берёт его же (CS_CATALOG).
-CATALOG_DIR="${CS_CATALOG:-../../embedded_catalog}"
+CATALOG_DIR="${CS_CATALOG:-../embedded_catalog}"
 if [ ! -f "$CATALOG_DIR/catalog.json" ]; then
     echo "нет каталога операторских пакетов: $CATALOG_DIR" >&2
     exit 2

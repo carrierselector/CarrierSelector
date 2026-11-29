@@ -24,6 +24,8 @@ env:
   PYTHON_VERSION: "3.14"
   PYTHONUNBUFFERED: "1"
   PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 
 jobs:
   tests:
@@ -66,7 +68,7 @@ jobs:
               raise SystemExit("нужен Tk не ниже 8.6: без него окно не собрать")
           PY
       - name: Check that no test module stopped being discovered
-        run: python tools/check_test_discovery.py
+        run: PYTHONPATH=. python tools/check_test_discovery.py
       - name: Core tests
         run: python -m unittest discover -s tests -v
       - name: GUI tests (Linux, виртуальный дисплей)
