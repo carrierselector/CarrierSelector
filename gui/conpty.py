@@ -40,6 +40,16 @@ class ConPtyError(RuntimeError):
     """ConPTY недоступен или не смог запустить процесс."""
 
 
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    """Права наследования дескрипторов при CreatePipe."""
+
+    _fields_ = [
+        ("nLength", ctypes.c_ulong),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", ctypes.c_int),
+    ]
+
+
 def _load():
     if not IS_WINDOWS:
         raise ConPtyError("ConPTY доступен только на Windows")
@@ -253,9 +263,21 @@ class ConPty:
             raise ConPtyError("ConPTY доступен только на Windows")
 
     def _pipe(self):
+        """Пара анонимных каналов с наследуемыми дескрипторами.
+
+        Клиент псевдоконсоли получает концы каналов при создании процесса,
+        поэтому каналы создаются наследуемыми; родительские концы
+        (``in_write`` и ``out_read``) затем лишаются наследования, чтобы не
+        утекать в дочерний процесс.
+        """
         read = ctypes.c_void_p()
         write = ctypes.c_void_p()
-        if not self._k32.CreatePipe(ctypes.byref(read), ctypes.byref(write), None, 0):
+        attrs = _SECURITY_ATTRIBUTES()
+        attrs.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
+        attrs.lpSecurityDescriptor = None
+        attrs.bInheritHandle = True
+        if not self._k32.CreatePipe(
+                ctypes.byref(read), ctypes.byref(write), ctypes.byref(attrs), 0):
             raise ConPtyError("CreatePipe не удался")
         return int(read.value or 0), int(write.value or 0)
 
@@ -278,6 +300,16 @@ class ConPty:
 
     # ------------------------------------------------------------- обмен
     def _read_loop(self) -> None:
+        try:
+            self._read_loop_body()
+        except BaseException as exc:  # noqa: BLE001 - диагностика не должна теряться
+            import traceback
+
+            self.diagnostics.append(
+                f"read_loop: {exc!r} {traceback.format_exc(limit=3)}")
+            self._queue.put(b"")
+
+    def _read_loop_body(self) -> None:
         buffer = ctypes.create_string_buffer(8192)
         read = ctypes.c_ulong(0)
         handle = self._out_read
