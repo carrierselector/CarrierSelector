@@ -275,7 +275,7 @@ class ModuleVerificationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             snapshot = br_import()
             rows = dict(snapshot.snapshot(tmp))
-            (Path(tmp) / "carrier_app.py").write_text(stale, encoding="utf-8")
+            (Path(tmp) / "carrier_app.py").write_text(stale, encoding="utf-8", newline="\n")
             rows["carrier_app.py"] = hashlib.sha256(stale.encode("utf-8")).hexdigest()
             with open(Path(tmp) / br.MANIFEST, "w", encoding="utf-8") as fh:
                 for rel, digest in rows.items():

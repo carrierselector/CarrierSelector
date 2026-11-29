@@ -1994,6 +1994,7 @@ class DedupeTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 module.dedupe(os.path.join(tmp, "нет-такого"))
 
+    @unittest.skipUnless(os.name != "nt", "права файла на Windows задают ACL")
     def test_different_permissions_are_not_merged(self):
         import importlib.util
 
@@ -2705,6 +2706,8 @@ class ConPtyStartupFailureTests(unittest.TestCase):
             self._run_with_failing_thread(construct_at=2))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"),
+                     "источники темы Linux проверяются на Linux")
 class SystemThemeDetectionTests(unittest.TestCase):
     """Определение оформления ОС: разбор ответов платформ и порядок источников."""
 
@@ -3932,6 +3935,7 @@ class PumpResilienceTests(unittest.TestCase):
 class InputSetupFailureTests(unittest.TestCase):
     """Отказ подготовки терминала виден в журнале, а CLI не запускается."""
 
+    @unittest.skipUnless(os.name == "posix", "сбой UTF-8 в PTY проверяется на POSIX")
     def test_window_reports_failed_terminal_setup(self):
         try:
             import tkinter

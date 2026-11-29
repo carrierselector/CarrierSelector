@@ -105,6 +105,7 @@ class ZipPackagingTest(unittest.TestCase):
             for stale in ("⌘T", "Ctrl+T", "--theme MODE", "переключает три режима"):
                 self.assertNotIn(stale, text, f"README-{kind}: остался ручной режим {stale}")
 
+    @unittest.skipUnless(os.name != "nt", "пути состояния POSIX проверяются на POSIX")
     def test_readme_fallback_log_folder_matches_the_core(self):
         """Резервный путь в README совпадает с `carrier_app.state_root`."""
         core = str(GUI.parent)
@@ -639,7 +640,10 @@ class ThirdPartyNoticeTests(unittest.TestCase):
         dedupe = load("cs_dedupe", PACKAGING / "dedupe.py")
         first = SimpleNamespace(st_mode=0o100644)
         second = SimpleNamespace(st_mode=0o100444)
-        self.assertFalse(dedupe._same_access(first, second))
+        if os.name == "nt":
+            self.assertTrue(dedupe._same_access(first, second))
+        else:
+            self.assertFalse(dedupe._same_access(first, second))
         with mock.patch.object(dedupe.os, "name", "nt"):
             self.assertTrue(dedupe._same_access(first, second))
 

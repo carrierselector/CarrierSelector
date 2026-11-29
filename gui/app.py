@@ -484,7 +484,28 @@ def adapt_pair(fg, bg, theme: str, owns_background: bool = True):
 
 
 def pid_alive(pid: int) -> bool:
-    """Процесс с таким PID ещё существует (EPERM тоже означает «жив»)."""
+    """Процесс с таким PID ещё существует (EPERM тоже означает «жив»).
+
+    На Windows ``os.kill(pid, 0)`` не проверка, а ``TerminateProcess``: он
+    завершает найденный процесс. Поэтому там используется OpenProcess и
+    GetExitCodeProcess.
+    """
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -644,7 +665,9 @@ class PtySession:
 
     def __init__(self, argv, env, cols=100, rows=30):
         self.argv = argv
-        self.env = env
+        # Окружение всегда наследуется: на Windows без SystemRoot дочерний
+        # процесс не инициализирует winsock и падает ещё до первого вывода.
+        self.env = {**os.environ, **(env or {})}
         self.proc = None
         self.term = None
         self.master = None
