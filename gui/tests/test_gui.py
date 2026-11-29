@@ -567,7 +567,11 @@ class DiagnosticExitTests(unittest.TestCase):
 
         session.poll = poll
         session.close = lambda: None
-        session.signal_term = lambda: None
+
+        def signal_term():
+            sent.append(b"CTRL-C")
+
+        session.signal_term = signal_term
         return session
 
     def test_diagnostic_run_asks_menu_to_exit(self):
@@ -575,13 +579,17 @@ class DiagnosticExitTests(unittest.TestCase):
         session = self._session(sent)
         self.assertTrue(session.terminate(grace=0.2, menu_exit=True))
         self.assertIn(b"0\r", sent, "меню не получило команду выхода")
+        self.assertNotIn(b"CTRL-C", sent,
+                         "Ctrl+C сменил бы приглашение и съел команду выхода")
 
     def test_interactive_close_keeps_safe_behaviour(self):
         """Без диагностического режима окно не шлёт пункт меню само."""
         sent = []
         session = self._session(sent)
+        session.poll = lambda: None
         self.assertFalse(session.terminate(grace=0.2, menu_exit=False))
-        self.assertEqual([], sent)
+        self.assertEqual([b"CTRL-C"], sent,
+                         "обычное закрытие прерывает действие, а не выходит из меню")
 
 
 class ApnHelpViewportTests(unittest.TestCase):

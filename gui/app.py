@@ -1003,15 +1003,18 @@ class PtySession:
         if self.poll() is not None:
             self.close()
             return True
-        try:
-            self.signal_term()
-        except OSError:
-            pass
         if menu_exit and self.term is not None:
             # На Windows Ctrl+C только прерывает действие: меню продолжает
             # работать. Штатный выход из меню — пункт 0; он нужен только
             # диагностическому запуску, где никакая операция не выполняется.
+            # Ctrl+C здесь не отправляется: он сменил бы приглашение и съел
+            # команду выхода.
             self.term.send(b"0\r")
+        else:
+            try:
+                self.signal_term()
+            except OSError:
+                pass
         deadline = time.time() + grace
         while time.time() < deadline:
             if self.poll() is not None:
