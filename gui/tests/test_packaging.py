@@ -446,6 +446,13 @@ class BuildPreflightTest(unittest.TestCase):
         self.assertIn("export CS_CATALOG", script)
         self.assertIn("pwd -P", script)
 
+    def test_spec_keeps_third_party_tests_out_of_the_bundle(self):
+        """Тесты winpty не попадают в архив: гейт чистоты отвергает пути tests/."""
+        spec = (PACKAGING / "CarrierSelectorGui.spec").read_text(encoding="utf-8")
+        self.assertIn('if package == "winpty"', spec)
+        self.assertIn('"winpty/tests" not in', spec)
+        self.assertIn('name.startswith("winpty.tests")', spec)
+
     def test_build_aborts_on_incomplete_alternate_catalog(self):
         """Усечённый альтернативный каталог останавливает сборку до PyInstaller."""
         with tempfile.TemporaryDirectory() as tmp:

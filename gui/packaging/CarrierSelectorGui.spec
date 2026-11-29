@@ -58,6 +58,12 @@ if sys.platform == "win32":
     packages.append("winpty")
 for package in packages:
     data, bins, hidden = collect_all(package)
+    if package == "winpty":
+        # Пакет несёт собственные тесты: в поставке они не нужны, а гейт
+        # чистоты архива отвергает любые пути с tests/.
+        data = [item for item in data
+                if "winpty/tests" not in item[0].replace("\\", "/")]
+        hidden = [name for name in hidden if not name.startswith("winpty.tests")]
     datas += data
     binaries += bins
     hiddenimports += hidden

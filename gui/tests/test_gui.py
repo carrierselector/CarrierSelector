@@ -1279,6 +1279,11 @@ class ScrollMechanismTests(unittest.TestCase):
         self.assertEqual([text for text, _ in app.screen.visible_lines(app.offset)][:3], before,
                          "новый вывод не сдвигает чтение")
         app._resize_screen(app.screen.rows + 1, app.screen.cols)
+        # Проверяется модель экрана, а не метрики шрифта: без этой записи
+        # событие <Configure> от root.update() вернёт размер, вычисленный по
+        # виджету, и перестройка пройдёт дважды — тогда сдвиг строки чтения
+        # зависел бы от шрифтов раннера.
+        app._last_size = (app.screen.cols, app.screen.rows)
         app._reanchor()
         app._render()
         app.root.update()
