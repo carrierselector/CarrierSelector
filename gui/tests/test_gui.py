@@ -571,6 +571,11 @@ class DiagnosticExitTests(unittest.TestCase):
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
 
+    def test_wrapped_prompt_still_matches(self):
+        """Жёсткий перенос внутри слова не ломает опознание приглашения."""
+        app = self._app("0. Выход\nВыберите дейст\nвие: ")
+        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
+
     def test_help_view_does_not_hide_live_pause(self):
         """Заголовок справки в виде не мешает живому приглашению Enter."""
         live = "Действие прервано.\nНажмите Enter, чтобы вернуться в меню... "
@@ -628,15 +633,17 @@ class DiagnosticExitTests(unittest.TestCase):
 
 
 class DiagnosticCloseChainTests(unittest.TestCase):
-    """Настоящая цепочка close -> terminate: неизвестное состояние без ввода."""
+    """Настоящая цепочка close -> terminate для неизвестного состояния."""
 
-    def _app(self, live):
+    def _app(self, live, alive=True):
         app = gui_app.App.__new__(gui_app.App)
         app.offset = 0
         app.diagnostic = True
         app.diagnostics_note = ""
         app.persist = False
         app.config = {}
+        app.hint = mock.Mock()
+        app.pal = {"text": "#000000"}
         app.screen = mock.Mock()
         app.screen.plain_text.return_value = live
         app._pump_once = lambda: None
@@ -648,14 +655,23 @@ class DiagnosticCloseChainTests(unittest.TestCase):
         app.session = mock.Mock()
         app.session.term = mock.Mock()
         app.session.bytes_read = 1
-        app.session.poll.return_value = None
+        app.session.poll.return_value = None if alive else 0
         return app
 
-    def test_unknown_state_never_sends_ctrl_c(self):
+    def test_unknown_state_keeps_session_and_window(self):
+        """Живой CLI без доказанного приглашения: ни ввода, ни закрытия."""
         app = self._app("Отправляю пакет сброса...")
         app.close()
         app.session.terminate.assert_not_called()
         app.session.send.assert_not_called()
+        app.root.destroy.assert_not_called()
+        self.assertIsNotNone(app.session, "сессия должна остаться живой")
+        self.assertTrue(app.last_diagnostic_error)
+
+    def test_finished_child_allows_normal_close(self):
+        """Процесс уже завершился: закрытие проходит обычным путём."""
+        app = self._app("Отправляю пакет сброса...", alive=False)
+        app.close()
         app.root.destroy.assert_called_once()
 
     def test_known_menu_state_reaches_terminate_with_command(self):

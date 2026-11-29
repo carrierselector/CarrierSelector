@@ -2429,16 +2429,22 @@ class App:
             self._closing = True
             try:
                 options = {"confirmed": self._stop_confirmed}
-                unknown = False
-                if getattr(self, "diagnostic", False):
+                # Правило действует только там, где остановка идёт терминалом
+                # окна (Windows). На POSIX процесс завершается SIGTERM, и
+                # приглашение меню не нужно.
+                windows_term = getattr(self.session, "term", None) is not None
+                if getattr(self, "diagnostic", False) and windows_term:
                     command = self._diagnostic_menu_exit()
                     if command:
                         options["menu_exit"] = command
-                    else:
-                        # Приглашение не доказано: окно не подаёт ни команд,
-                        # ни Ctrl+C и закрывается с записанной причиной.
-                        unknown = True
-                stopped = True if unknown else self.session.terminate(**options)
+                    elif self.session.poll() is None:
+                        # Приглашение не доказано, процесс жив: окно не подаёт
+                        # ни команд, ни Ctrl+C и не закрывается само — иначе
+                        # дочерний CLI остался бы без присмотра. Ограниченная
+                        # неудача честнее мнимого успеха.
+                        self._diagnostic_failed()
+                        return
+                stopped = self.session.terminate(**options)
             finally:
                 self._closing = False
             if not stopped:
@@ -2463,8 +2469,9 @@ class App:
             finally:
                 self.root.destroy()
 
-    MENU_PROMPT = "Выберите действие:"
-    PAUSE_PROMPT = "Нажмите Enter, чтобы вернуться в меню..."
+    # Сравниваются приглашения без пробелов: перенос строки не ломает проверку.
+    MENU_PROMPT = "Выберитедействие:"
+    PAUSE_PROMPT = "НажмитеEnter,чтобывернутьсявменю..."
 
     def _live_suffix(self, lines: int = 4) -> str:
         """Хвост живого документа: последнее, что выдал CLI.
@@ -2479,7 +2486,10 @@ class App:
         except Exception:  # noqa: BLE001 - экран не должен мешать закрытию
             return ""
         tail = "\n".join(text.splitlines()[-lines:])
-        return " ".join(tail.split())
+        # Пробелы убираются целиком: жёсткий перенос внутри слова («действие»)
+        # вставляет перевод строки в само приглашение, и сравнение с пробелом
+        # на этом месте не сработало бы.
+        return "".join(tail.split())
 
     def _drain(self) -> None:
         """Забирает уже прочитанное, чтобы хвост был актуальным."""
@@ -2517,6 +2527,14 @@ class App:
             return None
         self.diagnostics_note = "текущее приглашение CLI не распознано"
         return None
+
+    def _diagnostic_failed(self) -> None:
+        """Живой CLI в неизвестном состоянии: закрываться нельзя."""
+        note = self.diagnostics_note or "приглашение CLI не распознано"
+        self.last_diagnostic_error = note
+        print(f"Диагностика: {note}; окно не закрывается, CLI остаётся живым",
+              file=sys.stderr)
+        self._hint_stopping()
 
     def _live_progress(self) -> int:
         """Счётчик дошедшего вывода: доказывает, что пришло новое."""
