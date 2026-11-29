@@ -578,7 +578,8 @@ class DiagnosticExitTests(unittest.TestCase):
         sent = []
         session = self._session(sent)
         self.assertTrue(session.terminate(grace=0.2, menu_exit=True))
-        self.assertIn(b"0\r", sent, "меню не получило команду выхода")
+        self.assertIn(b"\r0\r", sent,
+                      "меню не получило команду выхода после приглашения Enter")
         self.assertNotIn(b"CTRL-C", sent,
                          "Ctrl+C сменил бы приглашение и съел команду выхода")
 
@@ -2207,7 +2208,7 @@ class CloseBlockingTests(unittest.TestCase):
 
     def _app(self, stopped):
         class Session:
-            def terminate(self, confirmed=None):
+            def terminate(self, confirmed=None, menu_exit=False):
                 return stopped
 
             def poll(self):
@@ -4308,7 +4309,7 @@ class NavigationKeyTests(unittest.TestCase):
             def send(self, data):
                 sent.append(data)
 
-            def terminate(self, grace=0.0, confirmed=None):
+            def terminate(self, grace=0.0, confirmed=None, menu_exit=False):
                 return True
 
             def kill(self):

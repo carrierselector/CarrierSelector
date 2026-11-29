@@ -1008,8 +1008,10 @@ class PtySession:
             # работать. Штатный выход из меню — пункт 0; он нужен только
             # диагностическому запуску, где никакая операция не выполняется.
             # Ctrl+C здесь не отправляется: он сменил бы приглашение и съел
-            # команду выхода.
-            self.term.send(b"0\r")
+            # команду выхода. Пустая строка закрывает приглашение «Нажмите
+            # Enter, чтобы вернуться в меню», если действие уже выполнено,
+            # и безвредна на самом меню.
+            self.term.send(b"\r0\r")
         else:
             try:
                 self.signal_term()
@@ -2430,9 +2432,10 @@ class App:
         if self.session is not None:
             self._closing = True
             try:
-                stopped = self.session.terminate(
-                    confirmed=self._stop_confirmed,
-                    menu_exit=getattr(self, "diagnostic", False))
+                options = {"confirmed": self._stop_confirmed}
+                if getattr(self, "diagnostic", False):
+                    options["menu_exit"] = True
+                stopped = self.session.terminate(**options)
             finally:
                 self._closing = False
             if not stopped:
