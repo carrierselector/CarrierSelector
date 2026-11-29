@@ -2512,6 +2512,11 @@ class App:
             self.diagnostics_note = "ввод по сценарию ещё не отработан"
             return None
         self._drain()
+        if self._live_progress() <= getattr(self, "_last_script_send", 0):
+            # После последней команды сценария новый вывод не пришёл: значит
+            # она ещё не отработана, и выход попал бы в её приглашение.
+            self.diagnostics_note = "после команды сценария нет нового вывода"
+            return None
         suffix = self._live_suffix()
         if suffix.endswith(self.MENU_PROMPT):
             return b"0\r"
@@ -2796,6 +2801,10 @@ def main(argv=None) -> int:
     def play_scripted(what):
         app._script_pending = max(0, getattr(app, "_script_pending", 1) - 1)
         app.play(what)
+        # Отметка после отправки: выход нельзя подавать, пока после последней
+        # команды сценария не пришёл новый вывод.
+        app._last_script_send = (app.session.bytes_read
+                                 if app.session is not None else 0)
 
     for step in steps:
         when, _, what = step.partition("=")

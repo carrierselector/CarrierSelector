@@ -625,6 +625,27 @@ class DiagnosticExitTests(unittest.TestCase):
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
         app.session.send.assert_called_once_with(b"\r")
 
+    def test_last_script_command_without_new_output_blocks_injection(self):
+        """Фикстура Codex: команда отправлена, нового вывода нет — тишина."""
+        app = self._app("0. Выход\nВыберите действие: ")
+        app._script_pending = 1
+        app._last_script_send = 50
+        app.session.bytes_read = 50
+        sent = []
+        app.session.send.side_effect = sent.append
+
+        def play_scripted(what):
+            app._script_pending = max(0, app._script_pending - 1)
+            app.session.send(what.encode())
+            app._last_script_send = app.session.bytes_read
+
+        play_scripted("1")
+        self.assertEqual([b"1"], sent)
+        self.assertIsNone(app._diagnostic_menu_exit(),
+                          "выход не должен попасть в непринятую команду")
+        self.assertEqual([b"1"], sent, "лишних байтов быть не должно")
+        self.assertIn("нового вывода", app.diagnostics_note)
+
     def test_pending_script_blocks_exit_injection(self):
         """Пока сценарий не отработан, окно не подаёт команды выхода."""
         app = self._app("0. Выход\nВыберите действие: ")

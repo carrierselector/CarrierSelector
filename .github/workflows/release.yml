@@ -35,10 +35,17 @@ jobs:
           set -euo pipefail
           cd artifacts
           ls -l
-          shopt -s nullglob
-          # Пользовательские ZIP и компактные tar.gz считаются вместе: в
-          # artifacts попадают только они, отчёты приёмки — .json и .log.
-          sha256sum ./*.zip ./*.tar.gz > SHA256SUMS.txt
+          # Пользовательские ZIP лежат в gui/out/, компактные tar.gz — в
+          # корне: манифест обязан покрывать оба набора, иначе релизные
+          # архивы остаются без контрольных сумм.
+          mapfile -t zips < <(find . -type f -name '*.zip' | sort)
+          mapfile -t tars < <(find . -type f -name '*.tar.gz' | sort)
+          echo "ZIP: ${#zips[@]}, tar.gz: ${#tars[@]}"
+          if [ "${#zips[@]}" -ne 4 ] || [ "${#tars[@]}" -ne 4 ]; then
+            echo "ожидалось 4 ZIP и 4 tar.gz, получено ${#zips[@]} и ${#tars[@]}"
+            exit 1
+          fi
+          sha256sum "${zips[@]}" "${tars[@]}" | sed 's#  \./#  ./#' > SHA256SUMS.txt
           cat SHA256SUMS.txt
       # Справочный вывод: жёсткие ссылки уже проверены гейтом в gui-ci.yml.
       - name: Print hardlink counts (informational)
