@@ -640,14 +640,17 @@ class WinPty:
         self.reader_eof = False
         self.transport_error = ""
         self._exit_status = None
+        self._state_lock = threading.Lock()
         self._proc = PtyProcess.spawn(
             list(argv), env=dict(env), dimensions=(self.rows, self.cols))
         self.pid = int(self._proc.pid)
         # Свой дескриптор процесса: он остаётся действительным и после того,
         # как библиотека освободит собственные, поэтому ожидание выхода не
         # зависит от её внутреннего состояния.
-        self._os_handle = self._open_process(self.pid)
-        self.diagnostics.append(f"winpty pid={self.pid}")
+        self._os_handle, open_error = self._open_process(self.pid)
+        self._handle_error = open_error
+        self.diagnostics.append(
+            f"winpty pid={self.pid} handle={self._os_handle} err={open_error or '-'}")
         self._reader = threading.Thread(
             target=self._pump, name="winpty-read", daemon=True)
         self._reader.start()
@@ -660,14 +663,10 @@ class WinPty:
                 try:
                     data = self._proc.read(65536)
                 except EOFError:
-                    # Конец потока означает, что клиент закрыл консоль.
-                    # Код возврата забираем здесь: опрос isalive() после
-                    # завершения может остаться «живым» и окно не узнает выход.
+                    # Конец потока доказывает только закрытие канала, не выход
+                    # процесса. Ждать здесь wait() нельзя: он опрашивает тот же
+                    # ненадёжный признак жизни и может заблокировать поток.
                     self.reader_eof = True
-                    try:
-                        self._exit_status = self._proc.wait()
-                    except (EOFError, OSError, ValueError) as exc:
-                        self.diagnostics.append(f"wait: {exc!r}")
                     return
                 except (OSError, ValueError) as exc:
                     self.reader_error = repr(exc)
@@ -721,58 +720,92 @@ class WinPty:
             return False
 
     @staticmethod
-    def _open_process(pid):
+    def _kernel32():
+        """Один типизированный набор Win32: без argtypes HANDLE обрезается."""
         import ctypes
+        import ctypes.wintypes as wt
 
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        SYNCHRONIZE = 0x00100000
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
-        return int(handle or 0)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel32.WaitForSingleObject.restype = wt.DWORD
+        kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wt.BOOL
+        kernel32.GetProcessId.argtypes = [wt.HANDLE]
+        kernel32.GetProcessId.restype = wt.DWORD
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+        return kernel32
 
-    def _native_exit_code(self):
-        """Код возврата берётся у Windows: библиотека отдаёт его не всегда.
+    def _open_process(self, pid):
+        """Свой дескриптор процесса: (handle, ошибка).
 
-        isalive()/exitstatus после завершения клиента могут остаться
-        неопределёнными, и окно никогда не узнало бы о выходе.
+        Дескриптор нужен по-настоящему широкий: усечённый до int на x64
+        указывает уже на другой объект, а любой сбой обязан быть виден.
         """
         import ctypes
 
-        WAIT_OBJECT_0 = 0
-        STILL_ACTIVE = 259
-        kernel32 = ctypes.windll.kernel32
-        handle = getattr(self, "_os_handle", 0) or self._open_process(self.pid)
+        kernel32 = self._kernel32()
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
         if not handle:
-            return None
-        try:
-            if kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0:
-                return None  # процесс ещё работает
-            code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return None
-            if code.value == STILL_ACTIVE:
-                return None
-            return int(code.value)
-        finally:
-            if not getattr(self, "_os_handle", 0):
-                kernel32.CloseHandle(handle)
+            return 0, f"OpenProcess err={ctypes.get_last_error()}"
+        return int(handle), ""
+
+    def _inspect_process(self):
+        """Состояние процесса: ('exited', код) | ('alive', None) | ('unknown', None)."""
+        import ctypes
+
+        WAIT_OBJECT_0 = 0
+        WAIT_TIMEOUT = 0x102
+        WAIT_FAILED = 0xFFFFFFFF
+        kernel32 = self._kernel32()
+        with self._state_lock:
+            handle = getattr(self, "_os_handle", 0)
+            if not handle:
+                return "unknown", None
+            wait = int(kernel32.WaitForSingleObject(handle, 0))
+            if wait == WAIT_OBJECT_0:
+                code = ctypes.wintypes.DWORD(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    self.transport_error = (
+                        f"GetExitCodeProcess err={ctypes.get_last_error()}")
+                    return "unknown", None
+                return "exited", int(code.value)
+            if wait == WAIT_TIMEOUT:
+                return "alive", None
+            error = ctypes.get_last_error()
+            detail = "WAIT_FAILED" if wait == WAIT_FAILED else f"wait={wait:#x}"
+            self.transport_error = f"{detail} err={error}"
+            self.diagnostics.append(self.transport_error)
+            return "unknown", None
 
     def poll(self):
-        """Только настоящий код выхода; сбой опроса не выдаётся за успех."""
+        """Только настоящий код выхода; сбой опроса не выдаётся за успех.
+
+        Признак жизни берётся у собственного дескриптора: WAIT_TIMEOUT —
+        процесс работает, WAIT_OBJECT_0 — завершился, и тогда код читается
+        без подстановок. WAIT_FAILED и отказ API попадают в transport_error.
+        """
         if self._exit_status is not None:
             return self._exit_status
-        status = self._native_exit_code()
-        if status is not None:
-            self._exit_status = status
-            return status
+        state, code = self._inspect_process()
+        if state == "exited" and code is not None:
+            self._exit_status = code
+            return code
+        if state != "unknown":
+            return None
+        # Свой дескриптор недоступен: остаётся спросить библиотеку, но её
+        # ответ принимается только как настоящий код, а не как признак жизни.
         try:
-            if self._proc.isalive():
-                return None
             status = self._proc.exitstatus
         except (EOFError, OSError, ValueError) as exc:
-            self.transport_error = repr(exc)
-            self.diagnostics.append(f"poll: {exc!r}")
+            if not self.transport_error:
+                self.transport_error = repr(exc)
+                self.diagnostics.append(f"poll: {exc!r}")
             return None
         if status is None:
             return None
@@ -793,15 +826,18 @@ class WinPty:
             return
         self._closed = True
         self._stop.set()
-        handle = getattr(self, "_os_handle", 0)
-        if handle:
-            try:
-                import ctypes
-
-                ctypes.windll.kernel32.CloseHandle(handle)
-            except OSError as exc:
-                self.diagnostics.append(f"close handle: {exc!r}")
+        # Итоговый код фиксируется до освобождения дескриптора: после закрытия
+        # опрашивать нечего, а повторный OpenProcess по PID может взять уже
+        # другой процесс с тем же номером.
+        if self._exit_status is None:
+            state, code = self._inspect_process()
+            if state == "exited":
+                self._exit_status = code
+        with self._state_lock:
+            handle = getattr(self, "_os_handle", 0)
             self._os_handle = 0
+            if handle:
+                self._kernel32().CloseHandle(handle)
         try:
             self._proc.close()
         except (EOFError, OSError, ValueError):

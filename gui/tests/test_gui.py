@@ -2297,6 +2297,55 @@ class WinPtyBackendTests(unittest.TestCase):
         self.assertIsNone(term.poll(), "сбой опроса не должен выглядеть кодом 0")
         self.assertTrue(term.transport_error)
 
+    def test_exit_code_is_the_real_one(self):
+        """Код возврата берётся у процесса, а не выводится из конца потока."""
+        for expected in (0, 7, 259):
+            with self.subTest(code=expected):
+                session = gui_app.PtySession(
+                    [sys.executable, "-c", f"raise SystemExit({expected})"],
+                    dict(os.environ), 80, 25)
+                self.addCleanup(session.close)
+                deadline = time.time() + 30
+                status = None
+                while time.time() < deadline:
+                    status = session.poll()
+                    if status is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(expected, status,
+                                 f"диагностика={session.diagnostics}")
+
+    def test_live_child_is_not_reported_as_exited(self):
+        session = gui_app.PtySession(
+            [sys.executable, "-u", "-c",
+             "import sys, time; print('waiting', flush=True); time.sleep(60)"],
+            dict(os.environ), 80, 25)
+        self.addCleanup(session.close)
+        deadline = time.time() + 30
+        data = b""
+        while time.time() < deadline and b"waiting" not in data:
+            data += session.read()
+            time.sleep(0.05)
+        self.assertIn(b"waiting", data,
+                      f"диагностика={session.diagnostics}")
+        self.assertIsNone(session.poll(), "живой процесс не должен выглядеть завершённым")
+
+    def test_inspection_failure_is_reported_not_hidden(self):
+        """Негодный дескриптор даёт диагностику, а не тихое «жив»."""
+        import conpty
+
+        term = conpty.WinPty.__new__(conpty.WinPty)
+        term.diagnostics = []
+        term.transport_error = ""
+        term._exit_status = None
+        term._state_lock = threading.Lock()
+        term._os_handle = 0xDEAD
+        term._closed = False
+        term._proc = type("P", (), {"exitstatus": None})()
+        self.addCleanup(term.close)
+        self.assertIsNone(term.poll())
+        self.assertTrue(term.transport_error, "сбой опроса не должен исчезнуть")
+
     def test_cyrillic_split_across_writes_survives(self):
         session = gui_app.PtySession(
             [sys.executable, "-u", "-c",
