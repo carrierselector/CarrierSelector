@@ -66,8 +66,17 @@ def extract(archive: Path, dest: Path) -> None:
     if system == "Darwin":
         run(["ditto", "-x", "-k", str(archive), str(dest)])
     elif system == "Windows":
-        run(["powershell", "-NoProfile", "-Command",
-             f"Expand-Archive -LiteralPath '{archive}' -DestinationPath '{dest}' -Force"])
+        # Expand-Archive на 70 000 файлов не укладывается в таймаут, поэтому
+        # распаковка идёт стандартной библиотекой; права из ZIP выставляются
+        # вручную — на Windows значим только бит запуска.
+        with zipfile.ZipFile(archive) as bundle:
+            for info in bundle.infolist():
+                target = bundle.extract(info, dest)
+                mode = (info.external_attr >> 16) & 0o777
+                if info.is_dir():
+                    continue
+                if mode & 0o111:
+                    os.chmod(target, 0o755)
     else:
         run(["unzip", "-q", str(archive), "-d", str(dest)])
 
