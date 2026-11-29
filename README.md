@@ -1,6 +1,7 @@
 # CarrierSelector
 
 [![Tests](https://github.com/carrierselector/CarrierSelector/actions/workflows/tests.yml/badge.svg)](https://github.com/carrierselector/CarrierSelector/actions/workflows/tests.yml)
+[![Сборки](https://github.com/carrierselector/CarrierSelector/actions/workflows/gui-ci.yml/badge.svg)](https://github.com/carrierselector/CarrierSelector/actions/workflows/gui-ci.yml)
 
 Профиль оператора от Apple — на нужную SIM iPhone, за одну перезагрузку.
 По USB, без джейлбрейка, профили Apple ставятся без изменений.
@@ -27,6 +28,24 @@
 Поддерживаются iPhone с 5G: от iPhone 12 и SE 3 до iPhone 18 Pro Max US и складного iPhone Duo (31 модель).
 Поддерживаются iOS 26.6–26.7 и iOS 27.x. Каждая модель получает профили из своей прошивки с подписью Apple.
 
+## Графическое окно
+
+Начиная с 6.5.2 программа открывается окном с журналом операций: шапка с
+названием и версией, прокручиваемый журнал, ввод прямо в журнале. Меню,
+подтверждения и порядок действий те же, что были в консоли, — окно запускает
+тот же консольный режим отдельным процессом и показывает его вывод.
+
+- Размер шрифта переключается между 8, 11 и 22 pt и запоминается.
+- Тема оформления берётся из системы: отдельного переключателя нет.
+- Длинные страницы прокручиваются колесом, панелью или клавишами.
+- Рабочий журнал пишется рядом с программой: на macOS — папка `logs` рядом с
+  `CarrierSelector.app`, на Windows и Linux — рядом с исполняемым файлом.
+  Внутрь подписанного приложения журналы не пишутся. Если эта папка недоступна,
+  журнал уходит в системный каталог, а фактический путь программа печатает при
+  запуске.
+
+Консольный режим сохранён: окно и обычный терминал работают на одном ядре.
+
 ## Как это работает
 
 - Профиль (Apple carrier bundle) упаковывается в IPCC, внешняя папка которого
@@ -51,7 +70,9 @@
 
 Готовые сборки для macOS (Apple Silicon и Intel), Windows x64 и Linux x64 —
 в [Releases](https://github.com/carrierselector/CarrierSelector/releases) и по
-ссылкам в теме на 4PDA. Python в сборках уже есть.
+ссылкам в теме на 4PDA. Python в сборках уже есть. В каждой сборке окно
+(`CarrierSelector.app` на macOS, `CarrierSelector.exe` на Windows,
+`CarrierSelector` на Linux) и консольный запуск.
 
 - Windows: нужен Apple Devices или iTunes.
 - Linux: нужен `usbmuxd`.
@@ -68,8 +89,13 @@ python3 -m venv .venv
 . .venv/bin/activate
 pip install -r python_assets/requirements.txt
 python tools/fetch_catalog.py      # каталог профилей Apple, ~170 МБ
-python carrier_app.py
+python carrier_app.py              # консольный режим
+python gui/app.py                  # окно с журналом операций
 ```
+
+Для окна нужен Tk не ниже 8.6: с системной привязкой Python к Tk 8.5 на macOS
+окно создаётся, но содержимое не рисуется. Подробности — в
+[gui/README.md](gui/README.md).
 
 `tools/fetch_catalog.py` скачивает архив каталога из релиза
 `catalog-6.5` и проверяет его SHA-256. В git каталог не хранится.
@@ -77,12 +103,16 @@ python carrier_app.py
 ## Тесты
 
 ```bash
-PYTHONPATH=. python -m unittest discover -s tests
+PYTHONPATH=. python -m unittest discover -s tests                 # ядро
+cd gui && PYTHONPATH=.:.. python -m unittest discover -s tests -t .  # окно
 ```
 
 Телефон не нужен: тесты используют эмулятор iPhone (`tests/fake_phone.py`),
 который ведёт себя как CommCenter, включая сброс пунктом 3. Тесты запускаются
-в GitHub Actions на macOS, Windows и Linux.
+в GitHub Actions на macOS (Apple Silicon и Intel), Windows и Linux: отдельно
+проверяются тесты ядра и окна, сборка приложения под каждую платформу, её
+архитектура, комплектность каталога профилей, работа журнала и приёмка
+готового ZIP.
 
 ## Лицензии
 

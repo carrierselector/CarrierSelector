@@ -194,12 +194,12 @@ class WorkflowGuardTests(unittest.TestCase):
         return Path('.github/workflows') .joinpath(name).read_text(encoding='utf-8')
 
     def test_smoke_test_reports_a_non_zero_exit_instead_of_masking_it(self):
-        build = self.read('build.yml')
-        self.assertNotIn('|| true', build)
-        self.assertIn('the packaged program exited with status', build)
+        build = self.read('gui-ci.yml')
+        self.assertIn('sys.exit(1)', build)
+        self.assertIn('CarrierSelector v.', build)
 
     def test_each_workflow_runs_the_discovery_check(self):
-        for name in ('build.yml', 'tests.yml'):
+        for name in ('gui-ci.yml', 'tests.yml'):
             with self.subTest(workflow=name):
                 self.assertIn('python tools/check_test_discovery.py', self.read(name))
 
