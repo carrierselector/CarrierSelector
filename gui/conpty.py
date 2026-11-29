@@ -162,6 +162,7 @@ class ConPty:
         self._lock = threading.RLock()
         self._teardown = threading.Lock()
         self._exit_code = None
+        self.diagnostics: list[str] = []
         self._start()
 
     # ------------------------------------------------------------- запуск
@@ -204,6 +205,8 @@ class ConPty:
                 ctypes.cast(block, ctypes.c_void_p), None,
                 ctypes.byref(startup), ctypes.byref(info)))
             if not started:
+                self.diagnostics.append(
+                    f"CreateProcessW err={ctypes.get_last_error()}")
                 raise ConPtyError(f"CreateProcessW не удался: {ctypes.get_last_error()}")
         finally:
             if attributes is not None:
@@ -280,6 +283,9 @@ class ConPty:
             ok = self._k32.ReadFile(
                 handle, buffer, len(buffer), ctypes.byref(read), None)
             if not ok or read.value == 0:
+                self.diagnostics.append(
+                    f"ReadFile ok={bool(ok)} read={read.value} "
+                    f"err={ctypes.get_last_error()} exit={self._exit_code}")
                 break
             self._queue.put(bytes(buffer[: read.value]))
         self._queue.put(b"")

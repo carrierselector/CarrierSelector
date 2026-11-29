@@ -52,6 +52,12 @@ def check(name: str, ok: bool | None, detail: str) -> None:
     print(f"{status:4} {name}: {detail}", flush=True)
 
 
+def tail(proc: subprocess.CompletedProcess, limit: int = 400) -> str:
+    """Хвост вывода процесса: причина отказа должна быть видна в отчёте."""
+    text = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    return text[-limit:].replace("\n", " | ") if text else "вывод пуст"
+
+
 def aggregate(rows: list[dict]) -> int:
     """Код возврата приёмки: любой FAIL обязательной проверки — отказ."""
     return 1 if any(row["status"] == "FAIL" for row in rows) else 0
@@ -366,7 +372,7 @@ def run_cli(binary: Path, workdir: Path) -> None:
     helped = "Путь на iPhone:" in text
     ok = proc.returncode == 0 and not missing and not trace and helped
     detail = (f"код {proc.returncode}, нет строк меню: {len(missing)}, "
-              f"справка APN: {helped}, traceback: {trace}")
+              f"справка APN: {helped}, traceback: {trace}; вывод: {tail(proc)}")
     if missing:
         detail += f"; пример: {missing[0][:60]}"
     check("классический CLI и меню", ok, detail)
@@ -381,7 +387,8 @@ def run_cli(binary: Path, workdir: Path) -> None:
     trace4 = "Traceback" in text4
     check("интерактивный ввод (пункт 4)",
           answered and not trace4 and proc4.returncode in (0, 2),
-          f"код {proc4.returncode}, ответ на ввод: {answered}, traceback: {trace4}")
+          f"код {proc4.returncode}, ответ на ввод: {answered}, traceback: {trace4}; "
+          f"вывод: {tail(proc4)}")
 
 
 def run_terminal_input(binary: Path, workdir: Path) -> None:

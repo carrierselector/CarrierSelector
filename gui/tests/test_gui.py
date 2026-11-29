@@ -2213,7 +2213,9 @@ class ConPtyNativeTests(unittest.TestCase):
         while time.time() < deadline and b"conpty-ok" not in data:
             data += term.read()
             time.sleep(0.05)
-        self.assertIn(b"conpty-ok", data)
+        self.assertIn(b"conpty-ok", data,
+                      f"pid={term.pid} poll={term.poll()} "
+                      f"diagnostics={getattr(term, 'diagnostics', [])}")
         self.assertTrue(term.resize(100, 30))
         self.assertTrue(term.terminate(grace=10.0, confirmed=lambda: True))
         self.assertIsNotNone(term.poll())
@@ -3543,7 +3545,8 @@ class MenuRepeatProcessTests(unittest.TestCase):
              "--measure", "--script", "1=t,2=,3=-1"],
             capture_output=True, text=True, env=env, timeout=120,
         )
-        self.assertEqual(0, proc.returncode, proc.stderr[-400:])
+        self.assertEqual(0, proc.returncode, proc.stderr[-600:])
+        self.assertIn("MEASURE ", proc.stdout, proc.stderr[-600:])
         line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("MEASURE "))
         data = json.loads(line[len("MEASURE "):])
         self.assertIs(False, data["render_mismatch"], "виджет разошёлся с экраном")
