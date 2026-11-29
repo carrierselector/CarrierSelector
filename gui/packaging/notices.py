@@ -57,12 +57,20 @@ SKIP_NAMES = {"__pycache__", "assets", "sources", "embedded_catalog"}
 
 
 def distribution_index() -> dict[str, tuple[str, ...]]:
-    """Верхний уровень модуля → имена установленных дистрибутивов."""
+    """Верхний уровень модуля → имена установленных дистрибутивов.
+
+    ``packages_distributions()`` берёт имена из ``top_level.txt``. У pywin32 там
+    встречаются пути вида ``win32\\lib\\win32con``, поэтому ключ приводится к
+    последнему компоненту: иначе модуль выглядел бы чужим.
+    """
     index: dict[str, tuple[str, ...]] = {}
     for module, dists in metadata.packages_distributions().items():
         names = tuple(sorted({name for name in dists if name}))
-        if names:
-            index[module] = names
+        if not names:
+            continue
+        key = str(module).replace("\\", "/").rsplit("/", 1)[-1]
+        if key:
+            index[key] = names
     return index
 
 

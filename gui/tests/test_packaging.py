@@ -597,6 +597,15 @@ class ThirdPartyNoticeTests(unittest.TestCase):
                           ("win32evtlogutil", "pywin32", "312"),
                           ("winerror", "pywin32", "312")], rows)
 
+    def test_path_like_top_level_keys_are_normalized(self):
+        """pywin32 пишет в top_level.txt пути win32\lib\win32con."""
+        metadata = self.notices.metadata
+        with mock.patch.object(metadata, "packages_distributions",
+                               return_value={"win32\\lib\\win32con": ["pywin32"]}):
+            index = self.notices.distribution_index()
+        self.assertEqual(("pywin32",), index.get("win32con"))
+        self.assertNotIn("win32\\lib\\win32con", index)
+
     def test_real_resolver_rejects_ambiguous_and_unknown(self):
         """Два владельца и модуль без владельца — ошибка сборки, не выбор наугад."""
         first = self.fake_dist("pywin32", ["win32/lib/winerror.py"])
