@@ -3,7 +3,7 @@
 # Каталог операторских пакетов входит всегда: отдельных вариантов сборки нет.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PY="${PY:-../venv314build/bin/python}"
+PY="${PY:-python3}"
 export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-${TMPDIR:-/tmp}/pyi-cfg}"
 OUT="${1:-dist}"
 # Снимок исходников: PyInstaller кладёт его в бандл, `--build-report` сверяет
