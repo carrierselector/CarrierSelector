@@ -665,6 +665,7 @@ class PtySession:
 
     def __init__(self, argv, env, cols=100, rows=30):
         self.argv = argv
+        self.backend = "pty"
         # Окружение всегда наследуется: на Windows без SystemRoot дочерний
         # процесс не инициализирует winsock и падает ещё до первого вывода.
         self.env = {**os.environ, **(env or {})}
@@ -683,7 +684,15 @@ class PtySession:
             # последовательности работают так же, как в обычном окне Windows.
             import conpty
 
-            self.term = conpty.ConPty(self.argv, self.env, cols, rows)
+            # Рабочий бэкенд Windows — winpty. Молчаливый откат на собственный
+            # ConPTY запрещён: он не отдаёт вывод, а второй запуск после
+            # неудачного старта оставил бы лишний дочерний процесс.
+            try:
+                self.term = conpty.WinPty(self.argv, self.env, cols, rows)
+            except ImportError as exc:
+                raise conpty.ConPtyError(
+                    "не установлена библиотека pywinpty для псевдоконсоли Windows") from exc
+            self.backend = conpty.WinPty.BACKEND
             self.pid = self.term.pid
             self.alive = True
             return

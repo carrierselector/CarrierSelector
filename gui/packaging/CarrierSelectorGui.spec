@@ -52,7 +52,11 @@ datas.append((CATALOG, "embedded_catalog"))
 
 binaries = []
 hiddenimports = ["carrier_app"]
-for package in ("pymobiledevice3", "cryptography"):
+packages = ["pymobiledevice3", "cryptography"]
+if sys.platform == "win32":
+    # Псевдоконсоль окна: pywinpty несёт свои DLL, их нужно собрать целиком.
+    packages.append("winpty")
+for package in packages:
     data, bins, hidden = collect_all(package)
     datas += data
     binaries += bins

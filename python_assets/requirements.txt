@@ -1,3 +1,4 @@
 # CarrierSelector v.6.3 — проверено с этими версиями
 pymobiledevice3==11.49.1
 cryptography>=43.0.0
+pywinpty==3.1.2; sys_platform == "win32"

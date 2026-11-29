@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import codecs
 import ctypes
 import os
 import queue
@@ -606,3 +607,135 @@ class ConPty:
         with self._lock:
             if self._hpc == hpc:
                 self._hpc = 0
+
+
+class WinPty:
+    """Псевдоконсоль Windows через библиотеку winpty (pywinpty).
+
+    Собственная обвязка CreatePseudoConsole на нативном раннере не отдавала
+    вывод: клиент завершался, а читающий поток оставался в ReadFile. Winpty —
+    та же псевдоконсоль, но с проверенной реализацией обмена. Чтение библиотеки
+    блокирующее, поэтому оно вынесено в отдельный поток: окно забирает
+    готовые байты и никогда не ждёт терминал.
+    """
+
+    BACKEND = "winpty"
+
+    def __init__(self, argv, env, cols=100, rows=30):
+        from winpty import PtyProcess
+
+        self.diagnostics = []
+        self.argv = list(argv)
+        self.env = dict(env)
+        self.cols = max(1, int(cols))
+        self.rows = max(1, int(rows))
+        self._closed = False
+        self._chunks = queue.Queue()
+        self._stop = threading.Event()
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.read_calls = 0
+        self.bytes_read = 0
+        self.reader_started = False
+        self.reader_error = ""
+        self.reader_eof = False
+        self.transport_error = ""
+        self._proc = PtyProcess.spawn(
+            list(argv), env=dict(env), dimensions=(self.rows, self.cols))
+        self.pid = int(self._proc.pid)
+        self.diagnostics.append(f"winpty pid={self.pid}")
+        self._reader = threading.Thread(
+            target=self._pump, name="winpty-read", daemon=True)
+        self._reader.start()
+
+    # ------------------------------------------------------------- чтение
+    def _pump(self) -> None:
+        self.reader_started = True
+        try:
+            while not self._stop.is_set():
+                try:
+                    data = self._proc.read(65536)
+                except EOFError:
+                    self.reader_eof = True
+                    return
+                except (OSError, ValueError) as exc:
+                    self.reader_error = repr(exc)
+                    self.diagnostics.append(f"read: {exc!r}")
+                    return
+                if not data:
+                    time.sleep(0.01)
+                    continue
+                chunk = data.encode("utf-8", "replace") if isinstance(data, str) else data
+                self.read_calls += 1
+                self.bytes_read += len(chunk)
+                self._chunks.put(chunk)
+        except BaseException as exc:  # noqa: BLE001 - поток не должен падать молча
+            self.reader_error = repr(exc)
+            self.diagnostics.append(f"reader crashed: {exc!r}")
+
+    def read(self, limit: int = 65536) -> bytes:
+        """Неблокирующая выдача: пустой результат означает «данных пока нет»."""
+        out = bytearray()
+        while len(out) < limit:
+            try:
+                chunk = self._chunks.get_nowait()
+            except queue.Empty:
+                break
+            out.extend(chunk)
+        return bytes(out)
+
+    # ------------------------------------------------------------- запись
+    def send(self, data: bytes) -> None:
+        if not data or self._closed:
+            return
+        try:
+            # Ввод приходит кусками: граница может разрезать UTF-8-символ,
+            # поэтому декодер хранит незавершённую последовательность.
+            text = self._decoder.decode(bytes(data))
+            if text:
+                self._proc.write(text)
+        except (EOFError, OSError, ValueError) as exc:
+            self.transport_error = repr(exc)
+            self.diagnostics.append(f"write: {exc!r}")
+
+    def interrupt(self) -> None:
+        self.send(b"\x03")
+
+    def resize(self, cols: int, rows: int) -> bool:
+        try:
+            self._proc.setwinsize(max(1, int(rows)), max(1, int(cols)))
+            return True
+        except (EOFError, OSError, ValueError) as exc:
+            self.diagnostics.append(f"resize: {exc!r}")
+            return False
+
+    def poll(self):
+        """Только настоящий код выхода; сбой опроса не выдаётся за успех."""
+        try:
+            if self._proc.isalive():
+                return None
+            status = self._proc.exitstatus
+        except (EOFError, OSError, ValueError) as exc:
+            self.transport_error = repr(exc)
+            self.diagnostics.append(f"poll: {exc!r}")
+            return None
+        return status
+
+    def kill(self) -> None:
+        try:
+            self._proc.terminate(force=True)
+        except (EOFError, OSError, ValueError) as exc:
+            self.diagnostics.append(f"kill: {exc!r}")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stop.set()
+        try:
+            self._proc.close()
+        except (EOFError, OSError, ValueError):
+            pass
+
+    @property
+    def eof(self) -> bool:
+        return self.reader_eof and self._chunks.empty()

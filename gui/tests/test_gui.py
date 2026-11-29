@@ -1632,13 +1632,16 @@ class ReviewRegressionTests(unittest.TestCase):
         gui_app.App.request_close(fake)
         self.assertTrue(fake.closed)
 
-    def test_windows_uses_conpty(self):
+    def test_windows_uses_winpty_backend(self):
+        """Windows работает через winpty; молчаливого отката на ConPTY нет."""
         with open(os.path.join(GUI, "app.py"), encoding="utf-8") as fh:
             source = fh.read()
-        self.assertIn("conpty.ConPty(", source)
+        self.assertIn("conpty.WinPty(", source)
+        self.assertIn("conpty.WinPty.BACKEND", source)
+        self.assertNotIn("conpty.ConPty(self.argv", source)
         module = __import__("conpty")
         if module.IS_WINDOWS:
-            self.skipTest("на Windows ConPTY проверяется нативно")
+            self.skipTest("на Windows бэкенд проверяется нативно")
         self.assertFalse(module.IS_WINDOWS)
         with self.assertRaises(module.ConPtyError):
             module.ConPty(["cmd"], {}, 80, 25)
@@ -2208,9 +2211,7 @@ class ConPtyNativeTests(unittest.TestCase):
     """Настоящая псевдоконсоль: запуск, вывод, размер, мягкая остановка."""
 
     def test_runs_child_and_reports_output(self):
-        import conpty
-
-        term = conpty.ConPty(
+        term = gui_app.PtySession(
             [sys.executable, "-c", "print('conpty-ok')"], dict(os.environ), 80, 25)
         self.addCleanup(term.close)
         deadline = time.time() + 30
@@ -2233,15 +2234,77 @@ class ConPtyNativeTests(unittest.TestCase):
         self.assertIsNotNone(term.poll())
 
 
+@unittest.skipUnless(os.name == "nt", "бэкенд псевдоконсоли проверяется на Windows")
+class WinPtyBackendTests(unittest.TestCase):
+    """Договор бэкенда: чтение не блокирует окно, сбой опроса не равен успеху."""
+
+    def test_shipping_backend_is_winpty(self):
+        session = gui_app.PtySession(
+            [sys.executable, "-c", "print('backend')"], dict(os.environ), 80, 25)
+        self.addCleanup(session.close)
+        self.assertEqual("winpty", session.backend)
+
+    def test_read_returns_promptly_while_child_stays_alive(self):
+        session = gui_app.PtySession(
+            [sys.executable, "-u", "-c", "import time; time.sleep(60)"],
+            dict(os.environ), 80, 25)
+        self.addCleanup(session.close)
+        started = time.time()
+        data = session.read()
+        elapsed = time.time() - started
+        self.assertEqual(b"", data)
+        self.assertLess(elapsed, 0.5, "чтение терминала заблокировало вызывающий поток")
+        self.assertIsNone(session.poll(), "живой процесс не должен выглядеть завершённым")
+
+    def test_poll_error_is_not_reported_as_success(self):
+        import conpty
+
+        class Broken:
+            def isalive(self):
+                raise OSError("канал недоступен")
+
+            def close(self):
+                pass
+
+        term = conpty.WinPty.__new__(conpty.WinPty)
+        term.diagnostics = []
+        term.transport_error = ""
+        term._closed = False
+        term._proc = Broken()
+        term._stop = threading.Event()
+        term._stop.set()
+        term._chunks = queue.Queue()
+        self.addCleanup(term.close)
+        self.assertIsNone(term.poll(), "сбой опроса не должен выглядеть кодом 0")
+        self.assertTrue(term.transport_error)
+
+    def test_cyrillic_split_across_writes_survives(self):
+        session = gui_app.PtySession(
+            [sys.executable, "-u", "-c",
+             "import sys; sys.stdin.reconfigure(encoding='utf-8');"
+             " print('echo:' + sys.stdin.read(2), flush=True)"],
+            dict(os.environ), 80, 25)
+        self.addCleanup(session.close)
+        payload = "пп".encode("utf-8")
+        session.send(payload[:1])
+        time.sleep(0.2)
+        session.send(payload[1:])
+        deadline = time.time() + 30
+        data = b""
+        while time.time() < deadline and b"echo:" not in data:
+            data += session.read()
+            time.sleep(0.05)
+        self.assertIn("echo:пп".encode("utf-8"), data,
+                      f"диагностика={getattr(session.term, 'diagnostics', [])}")
+
+
 @unittest.skipUnless(os.name == "nt", "поток ConPTY проверяется на Windows")
 class ConPtyStreamTests(unittest.TestCase):
     """Поток псевдоконсоли: маркер доходит до конца, ввод возвращается."""
 
     def test_marker_arrives_and_input_round_trips(self):
-        import conpty
-
         payload = "print('marker-1', flush=True); import sys;"
-        term = conpty.ConPty(
+        term = gui_app.PtySession(
             [sys.executable, "-u", "-c",
              payload + " sys.stdout.write('ready');sys.stdout.flush();"
                        "line=sys.stdin.readline();print('got:'+line.strip(), flush=True)"],

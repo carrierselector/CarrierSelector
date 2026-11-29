@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import json
 import io
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -34,6 +35,24 @@ def load(name: str, path: Path):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _bash():
+    """bash для сборки: на Windows `bash` в System32 — это запускалка WSL."""
+    if os.name != "nt":
+        return "bash"
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
+        Path(os.environ.get("ProgramW6432", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Git" / "bin" / "bash.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower():
+        return found
+    raise unittest.SkipTest("не найден bash Git for Windows")
 
 
 class ZipPackagingTest(unittest.TestCase):
@@ -436,7 +455,7 @@ class BuildPreflightTest(unittest.TestCase):
             out = Path(tmp) / "dist"
             env = dict(os.environ, CS_CATALOG=str(catalog), PY=sys.executable,
                        CS_SOURCE_SNAPSHOT=str(Path(tmp) / "snap"))
-            proc = subprocess.run(["bash", str(PACKAGING / "build_app.sh"), str(out)],
+            proc = subprocess.run([_bash(), str(PACKAGING / "build_app.sh"), str(out)],
                                   capture_output=True, text=True, env=env, cwd=str(GUI), timeout=300)
             text = proc.stdout + proc.stderr
             self.assertNotEqual(0, proc.returncode, text)
