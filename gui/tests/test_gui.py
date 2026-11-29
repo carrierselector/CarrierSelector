@@ -2241,7 +2241,14 @@ class ConPtyNativeTests(unittest.TestCase):
         deadline = time.time() + 10
         while time.time() < deadline and term.poll() is None:
             time.sleep(0.05)
-        self.assertIsNotNone(term.poll(), "процесс не завершился после остановки")
+        status = term.poll()
+        self.assertIsNotNone(
+            status,
+            "процесс не завершился после остановки: "
+            f"exit={getattr(term.term, '_exit_status', None)} "
+            f"eof={getattr(term.term, 'reader_eof', None)} "
+            f"handle={getattr(term.term, '_os_handle', None)} "
+            f"diagnostics={term.diagnostics}")
 
 
 @unittest.skipUnless(os.name == "nt", "бэкенд псевдоконсоли проверяется на Windows")

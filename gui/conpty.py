@@ -643,6 +643,10 @@ class WinPty:
         self._proc = PtyProcess.spawn(
             list(argv), env=dict(env), dimensions=(self.rows, self.cols))
         self.pid = int(self._proc.pid)
+        # Свой дескриптор процесса: он остаётся действительным и после того,
+        # как библиотека освободит собственные, поэтому ожидание выхода не
+        # зависит от её внутреннего состояния.
+        self._os_handle = self._open_process(self.pid)
         self.diagnostics.append(f"winpty pid={self.pid}")
         self._reader = threading.Thread(
             target=self._pump, name="winpty-read", daemon=True)
@@ -716,6 +720,17 @@ class WinPty:
             self.diagnostics.append(f"resize: {exc!r}")
             return False
 
+    @staticmethod
+    def _open_process(pid):
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+        return int(handle or 0)
+
     def _native_exit_code(self):
         """Код возврата берётся у Windows: библиотека отдаёт его не всегда.
 
@@ -724,14 +739,15 @@ class WinPty:
         """
         import ctypes
 
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        WAIT_OBJECT_0 = 0
         STILL_ACTIVE = 259
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False,
-                                      int(self.pid))
+        handle = getattr(self, "_os_handle", 0) or self._open_process(self.pid)
         if not handle:
             return None
         try:
+            if kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0:
+                return None  # процесс ещё работает
             code = ctypes.c_ulong()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return None
@@ -739,7 +755,8 @@ class WinPty:
                 return None
             return int(code.value)
         finally:
-            kernel32.CloseHandle(handle)
+            if not getattr(self, "_os_handle", 0):
+                kernel32.CloseHandle(handle)
 
     def poll(self):
         """Только настоящий код выхода; сбой опроса не выдаётся за успех."""
@@ -776,6 +793,15 @@ class WinPty:
             return
         self._closed = True
         self._stop.set()
+        handle = getattr(self, "_os_handle", 0)
+        if handle:
+            try:
+                import ctypes
+
+                ctypes.windll.kernel32.CloseHandle(handle)
+            except OSError as exc:
+                self.diagnostics.append(f"close handle: {exc!r}")
+            self._os_handle = 0
         try:
             self._proc.close()
         except (EOFError, OSError, ValueError):
