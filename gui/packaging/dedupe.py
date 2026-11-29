@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import itertools
 import os
@@ -63,6 +64,15 @@ def _same_access(keeper_stat: os.stat_result, link_stat: os.stat_result) -> bool
             == stat_module.S_IMODE(link_stat.st_mode))
 
 
+LINK_LIMIT_ERRNO = getattr(errno, "EMLINK", 31)
+
+
+def _link_limit(exc: OSError) -> bool:
+    """Сработал предел числа жёстких ссылок файловой системы."""
+    return getattr(exc, "errno", None) == LINK_LIMIT_ERRNO or \
+        getattr(exc, "winerror", None) == 1142
+
+
 def _long_path(root: str) -> str:
     """Путь без ограничения длины на Windows.
 
@@ -86,6 +96,11 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
     total = 0
     unreadable = 0
     walk_errors: list[OSError] = []
+    reasons: list[str] = []
+
+    def note(problem: str) -> None:
+        if len(reasons) < 3:
+            reasons.append(problem)
     for base, _dirs, files in os.walk(root, onerror=walk_errors.append):
         for name in files:
             path = os.path.join(base, name)
@@ -104,11 +119,7 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
     saved_files = 0
     saved_bytes = 0
     failed = 0
-    reasons: list[str] = []
-
-    def note(problem: str) -> None:
-        if len(reasons) < 3:
-            reasons.append(problem)
+    skipped = 0
     for size, paths in by_size.items():
         if size == 0 or len(paths) < 2:
             continue
@@ -143,6 +154,11 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
             try:
                 _link_over(keeper, path)
             except OSError as exc:
+                if _link_limit(exc):
+                    # NTFS допускает 1024 ссылки на файл, POSIX — свой предел.
+                    # Остальные копии просто остаются отдельными файлами.
+                    skipped += 1
+                    continue
                 failed += 1
                 note(f"{path}: {exc}")
                 continue
@@ -152,7 +168,7 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
     return {"files": total, "linked": saved_files, "bytes": saved_bytes,
             "failed": failed + unreadable + walk_failed,
             "unreadable": unreadable, "walk_errors": walk_failed,
-            "reasons": reasons}
+            "skipped": skipped, "reasons": reasons}
 
 
 def main(argv: list[str]) -> int:
@@ -169,6 +185,8 @@ def main(argv: list[str]) -> int:
     mib = stats["bytes"] / (1024 * 1024)
     print(f"файлов: {stats['files']}, сэкономлено ссылок: {stats['linked']}, "
           f"{mib:.1f} МиБ{' (пробный прогон)' if dry else ''}")
+    if stats["skipped"]:
+        print(f"предел жёстких ссылок: {stats['skipped']} файлов оставлены копиями")
     if stats["failed"]:
         print(f"не удалось обработать файлов: {stats['failed']}", file=sys.stderr)
         if stats["walk_errors"]:

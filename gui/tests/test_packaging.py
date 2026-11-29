@@ -643,6 +643,16 @@ class ThirdPartyNoticeTests(unittest.TestCase):
         with mock.patch.object(dedupe.os, "name", "nt"):
             self.assertTrue(dedupe._same_access(first, second))
 
+    def test_dedupe_treats_link_limit_as_skipped(self):
+        """Предел числа жёстких ссылок — не ошибка сборки, а отдельная копия."""
+        dedupe = load("cs_dedupe", PACKAGING / "dedupe.py")
+        windows_limit = OSError(0, "too many links")
+        windows_limit.winerror = 1142
+        posix_limit = OSError(31, "too many links")
+        self.assertTrue(dedupe._link_limit(windows_limit))
+        self.assertTrue(dedupe._link_limit(posix_limit))
+        self.assertFalse(dedupe._link_limit(OSError(13, "denied")))
+
     def test_strict_check_does_not_need_local_metadata(self):
         """Проверка опирается на инвентарь, а не на установленные пакеты."""
         bundle = self.bundle()
