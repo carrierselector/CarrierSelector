@@ -20,6 +20,16 @@ from pathlib import Path
 IMSI_KEY = "InternationalMobileSubscriberIdentity"
 ICCID_KEY = "IntegratedCircuitCardIdentity"
 
+_PRIVATE_DIGITS = re.compile(r"\d{10,}")
+_PRIVATE_HEX = re.compile(r"\b[0-9A-Fa-f]{8}-?[0-9A-Fa-f]{16}\b|\b[0-9a-fA-F]{40}\b")
+
+
+def scrub(text: object) -> str:
+    """Hide IMSI/ICCID/UDID-like values in anything printed to the terminal."""
+    value = _PRIVATE_DIGITS.sub("<private identifier>", str(text))
+    return _PRIVATE_HEX.sub("<private identifier>", value)
+
+
 
 def normalize_iccid(value: object) -> str:
     """Normalize the optional SIM-file padding nibble without inventing digits."""
@@ -259,7 +269,7 @@ def main() -> int:
             json.dump(state, handle, indent=2)
             handle.write("\n")
     except Exception as exc:
-        message = re.sub(r"[0-9]{12,}", "<private identifier>", str(exc))
+        message = scrub(exc)
         print(f"error: {type(exc).__name__}: {message}", file=sys.stderr)
         return 2
     print(

@@ -21,6 +21,11 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from tools.read_phone_carrier_state import scrub
+else:
+    from read_phone_carrier_state import scrub
+
 
 IMSI_RE = re.compile(r"[0-9]{14,16}")
 ICCID_RE = re.compile(r"[0-9]{18,22}")
@@ -554,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.handler(args)
     except (BuildError, OSError, zipfile.BadZipFile) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {scrub(exc)}", file=sys.stderr)
         return 2
 
 

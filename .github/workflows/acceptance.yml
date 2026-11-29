@@ -1,0 +1,144 @@
+# Приёмочные испытания пользовательских ZIP-дистрибутивов (v6.5.2).
+# Установка: скопировать в .github/workflows/acceptance.yml. Запуск — вручную
+# или вызовом из release.yml; push и первый запуск только после согласования.
+# Проверяется именно распакованный ZIP, который получит пользователь, а не
+# исходное дерево: структура, права, подпись, SHA256.txt, полнота каталога,
+# зависимости, CLI с меню, интерактивный ввод, обе темы, открытие окна.
+name: CarrierSelector acceptance
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.14"
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  accept:
+    name: Accept ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            label: macOS-Apple-Silicon
+            title: "macOS Apple Silicon"
+            kind: mac
+            source: dist/CarrierSelector.app
+            arch: arm64
+          - os: macos-15-intel
+            label: macOS-Intel
+            title: "macOS Intel"
+            kind: mac
+            source: dist/CarrierSelector.app
+            arch: x86_64
+          - os: windows-2022
+            label: Windows-x64
+            title: "Windows x64"
+            kind: windows
+            source: dist/CarrierSelector
+            arch: ""
+          - os: ubuntu-24.04
+            label: Linux-x64
+            title: "Linux x64"
+            kind: linux
+            source: dist/CarrierSelector
+            arch: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r python_assets/requirements.txt pyinstaller==6.22.3
+      - name: Fetch verified carrier catalog
+        run: python tools/fetch_catalog.py
+      - name: Select a Python with Tk (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y python3-tk xvfb python3-pip
+          if python -c "import tkinter" 2>/dev/null; then
+            echo "GUI_PY=python" >> "$GITHUB_ENV"
+          else
+            /usr/bin/python3 -m pip install --break-system-packages -q \
+              -r python_assets/requirements.txt \
+              pyinstaller==6.22.3
+            echo "GUI_PY=/usr/bin/python3" >> "$GITHUB_ENV"
+          fi
+      - name: Check Tk in the interpreter
+        shell: bash
+        run: |
+          "${GUI_PY:-python}" - <<'PY'
+          import sys, tkinter
+          print(f"python {sys.version.split()[0]}, Tk {tkinter.TkVersion}")
+          if tkinter.TkVersion < 8.6:
+              raise SystemExit("нужен Tk не ниже 8.6: без него окно не собрать")
+          PY
+      - name: Build bundle (dedupe, sign)
+        env:
+          PYINSTALLER_CONFIG_DIR: ${{ runner.temp }}/pyi
+          CARRIER_SELECTOR_TARGET_ARCH: ${{ matrix.arch }}
+        working-directory: gui
+        shell: bash
+        run: PY="${GUI_PY:-python}" packaging/build_app.sh dist
+      - name: Package user ZIP
+        working-directory: gui
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="${GUI_PY:-python}"
+          "$PY" packaging/make_zip.py "${{ matrix.source }}" \
+            --label "${{ matrix.title }}" --kind "${{ matrix.kind }}" --out out
+          ls -l out
+      - name: Accept the extracted distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="${GUI_PY:-python}"
+          archive=$(ls gui/out/*.zip | head -1)
+          manifest="catalog-manifest.json"
+          args=(--expect full --json "report-${{ matrix.label }}.json")
+          if [ -f "$manifest" ]; then
+            args+=(--manifest "$manifest")
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # Окно и отчёт о темах требуют виртуального дисплея: xvfb-run
+            # подставляется внутри accept_zip.py, если он есть в PATH.
+            sudo apt-get install -y xvfb >/dev/null 2>&1 || true
+          fi
+          "$PY" acceptance/accept_zip.py "$archive" "${args[@]}" | tee acceptance.log
+      - name: Publish the report
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          report = pathlib.Path(os.environ.get("REPORT", ""))
+          lines = ["## Приёмка ZIP", ""]
+          if report.is_file():
+              for row in json.loads(report.read_text(encoding="utf-8")):
+                  lines.append(f"- {row['status']}: {row['check']} — {row['detail']}")
+          else:
+              lines.append("Отчёт не создан: смотрите лог шага проверки.")
+          summary = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
+          summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+        env:
+          REPORT: report-${{ matrix.label }}.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: CarrierSelector-zip-${{ matrix.label }}
+          path: |
+            report-${{ matrix.label }}.json
+            acceptance.log
+            gui/out/*.zip
+          if-no-files-found: warn

@@ -3,6 +3,7 @@ import asyncio
 import sys
 import types
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -67,9 +68,11 @@ class ResetEvidenceTests(unittest.TestCase):
         events = ['"kInstallResult": false', "Install bundle: unrelated",
                   "No symlinks available", "Deleting Bundle Carrier Bundles/iPhone/target",
                   '"kInstallResult": true', '"kInstallResult": false']
-        evidence = {}
-        for event in events:
-            carrier_app._note_reset_message(event, "target", evidence)
+        mark = datetime(2026, 11, 27, 16, 14, 0, tzinfo=timezone.utc)
+        evidence = {"baseline_ts": mark}
+        for index, event in enumerate(events):
+            carrier_app._note_reset_message(event, "target", evidence,
+                                            event_time=mark + timedelta(seconds=index + 1))
             self.assertNotIn("result", evidence)
             self.assertNotIn("transaction_correlated", evidence)
         self.assertTrue(evidence["removed"])
@@ -181,10 +184,14 @@ class ResetWatcherTests(unittest.IsolatedAsyncioTestCase):
             async def get_pid_list(self):
                 return {"Payload": {"1": {"ProcessName": "CommCenter"}}}
             async def syslog(self, pid):
-                for message in ("Deleting Bundle Carrier Bundles/iPhone/target",
-                                "No symlinks available"):
+                # Первая запись становится отметкой до отправки, поэтому
+                # удаление обязано прийти следующей: время записи — на телефоне.
+                mark = datetime(2026, 11, 27, 16, 14, 0, tzinfo=timezone.utc)
+                for index, message in enumerate(("No symlinks available",
+                                                 "Deleting Bundle Carrier Bundles/iPhone/target")):
                     seen.append(message)
-                    yield SimpleNamespace(message=message)
+                    yield SimpleNamespace(message=message,
+                                          timestamp=mark + timedelta(seconds=index))
                 await asyncio.Event().wait()
 
         services = types.ModuleType("pymobiledevice3.services")

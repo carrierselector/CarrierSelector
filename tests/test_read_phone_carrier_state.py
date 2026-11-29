@@ -1,8 +1,12 @@
+import contextlib
+import io
+import tempfile
 import unittest
 from types import SimpleNamespace
+from pathlib import Path
 from unittest import mock
 
-from tools.read_phone_carrier_state import read_states
+from tools.read_phone_carrier_state import main, read_states
 
 
 class ReadPhoneCarrierStateTests(unittest.IsolatedAsyncioTestCase):
@@ -45,6 +49,30 @@ class ReadPhoneCarrierStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(overview["lines"][0]["imsi"], values["InternationalMobileSubscriberIdentity2"])
         self.assertEqual(overview["lines"][0]["iccid"], values["IntegratedCircuitCardIdentity2"])
         self.assertNotEqual(overview["lines"][0]["imsi"], values["InternationalMobileSubscriberIdentity"])
+
+
+
+class PrivateErrorOutputTests(unittest.TestCase):
+    """The state reader must not echo identifiers from an exception."""
+
+    UDID = "00008150-001A2B3C4D5E6F70"
+    IMSI = "250010123456789"
+
+    def test_main_scrubs_identifiers_from_exception_text(self):
+        error = RuntimeError(f"udid {self.UDID} imsi {self.IMSI} unreadable")
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "state.json"
+            with mock.patch("tools.read_phone_carrier_state.read_state", mock.AsyncMock(side_effect=error)), \
+                    mock.patch("sys.argv", ["read_phone_carrier_state.py", "--output", str(target)]), \
+                    contextlib.redirect_stderr(stderr):
+                code = main()
+        self.assertEqual(code, 2)
+        text = stderr.getvalue()
+        self.assertNotIn("001A2B3C4D5E6F70", text)
+        self.assertNotIn(self.IMSI, text)
+        self.assertIn("<private identifier>", text)
+        self.assertIn("RuntimeError", text)
 
 
 if __name__ == "__main__":

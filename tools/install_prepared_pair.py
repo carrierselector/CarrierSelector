@@ -32,10 +32,12 @@ from pymobiledevice3.exceptions import (
 
 if __package__:
     from tools.build_selector_ipcc import BuildError, make_private_dir, normalized_selector, verify_apple_signatures
-    from tools.read_phone_carrier_state import read_state
+    from tools.device_lock import device_operation_lock
+    from tools.read_phone_carrier_state import read_state, scrub
 else:
     from build_selector_ipcc import BuildError, make_private_dir, normalized_selector, verify_apple_signatures
-    from read_phone_carrier_state import read_state
+    from device_lock import device_operation_lock
+    from read_phone_carrier_state import read_state, scrub
 
 
 DIRECTIONS = ("forward", "revert")
@@ -117,11 +119,47 @@ def load_manifest(pair: Path) -> dict[str, object]:
     return manifest
 
 
+def package_path(pair: Path, filename: object) -> Path:
+    """Resolve a manifest package name strictly inside the prepared pair folder.
+
+    The manifest is user-supplied input, so a name such as ``../x.ipcc``, an
+    absolute path, a nested path, a Windows separator or a symlink must not be
+    able to make the tool read (and later send) bytes that live outside the
+    audited pair.  The name is therefore a plain file name: exactly one path
+    component, no traversal, no links, and the resolved file's parent must be
+    the resolved pair folder itself.
+    """
+    name = filename if isinstance(filename, str) else ""
+    if not name or "\x00" in name:
+        raise BuildError("prepared pair package name is empty or damaged")
+    if name in (".", "..") or name.startswith("~"):
+        raise BuildError("prepared pair package name points outside the pair folder")
+    separators = {"/", "\\"} | ({os.altsep} if os.altsep else set())
+    if any(separator in name for separator in separators):
+        raise BuildError("prepared pair package name must be a plain file name")
+    try:
+        root = pair.resolve(strict=True)
+    except OSError as exc:
+        raise BuildError("prepared pair folder is unavailable") from exc
+    candidate = root / name
+    if candidate.is_symlink():
+        raise BuildError("prepared pair package must not be a symbolic link")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise BuildError(f"prepared package is missing: {name}") from exc
+    if resolved.parent != root or resolved.name != name:
+        raise BuildError("prepared package is outside the pair folder")
+    if not resolved.is_file():
+        raise BuildError("prepared package is not a regular file")
+    return resolved
+
+
 def inspect_package(pair: Path, direction: str, manifest: dict[str, object]) -> bytes:
     package_entry = package_entry_for(manifest, direction)
     filename = str(package_entry["file"])
     expected_identifier = str(package_entry["bundle_identifier"])
-    path = pair / filename
+    path = package_path(pair, package_entry.get("file"))
     payload = path.read_bytes()
     if sha256(payload) != package_entry.get("sha256"):
         raise BuildError(f"prepared package digest changed: {filename}")
@@ -421,6 +459,23 @@ async def wait_for_verified_state(
     return None
 
 
+def auxiliary_receipt(path: Path, receipt: dict[str, object]) -> str | None:
+    """Best-effort operational receipt; returns the failure text, never raises.
+
+    The switch log lives next to the markers, not in the binding folder.  If the
+    state folder runs out of space, that must not stop the authoritative
+    publication of what the phone reported: an unused receipt is a diagnostic
+    loss, a lost ``bound`` record is a safety loss.  The caller reports the
+    failure in its own words instead of letting an OSError escape after the
+    phone was already changed.
+    """
+    try:
+        write_receipt(path, receipt)
+    except OSError as exc:
+        return scrub(exc) or "ошибка записи"
+    return None
+
+
 def write_receipt(path: Path, receipt: dict[str, object]) -> None:
     data = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     fd, name = tempfile.mkstemp(prefix=".receipt-", dir=path.parent)
@@ -435,7 +490,36 @@ def write_receipt(path: Path, receipt: dict[str, object]) -> None:
             os.unlink(name)
 
 
+def app_module():
+    """The application module: one implementation of the binding rules.
+
+    The import is deliberately late.  ``carrier_app`` imports this module, so a
+    module-level import would be circular, and a direct-script run would then
+    load a second copy of the helper.  The import goes through the repository
+    root, the same way ``tools/device_lock.py`` resolves the state folder.
+    """
+    try:
+        import carrier_app
+    except ImportError:  # запуск отдельным скриптом из папки tools
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import carrier_app
+    return carrier_app
+
+
 async def run(args: argparse.Namespace) -> int:
+    """Preflight reads freely; a mutating run reserves the phone first.
+
+    The reservation is taken before any planning state is read and held until
+    the final state is published, so a standalone ``--execute`` cannot run
+    beside a window operation that already holds the phone.
+    """
+    if not args.execute:
+        return await _run(args)
+    with device_operation_lock():
+        return await _run(args)
+
+
+async def _run(args: argparse.Namespace) -> int:
     pair = args.pair.resolve()
     state_dir = (args.state_dir or pair).resolve()
     make_private_dir(state_dir)
@@ -469,23 +553,51 @@ async def run(args: argparse.Namespace) -> int:
     }
     pair_key = sha256(json.dumps(marker_material, sort_keys=True).encode())[:16]
     marker = state_dir / f".{pair_key}-{args.direction}-{marker_suffix}.once"
+    app = app_module()
+    label = f"{desired_identifier.removeprefix('com.apple.')} {desired_version}"
+    # The already-active shortcut is a no-op, but it must not destroy evidence:
+    # when the previous attempt is still unresolved the one-shot marker stays on
+    # disk and only the pending record plus a confirmed reset can resolve it.
+    # Live equality never resolves an attempt, so it cannot clear the marker.
+    unresolved = app.has_unresolved_attempt(state)
     if (state.get("bundle_identifier") == desired_identifier
             and version_tuple(state.get("bundle_version")) >= version_tuple(desired_version)):
-        if args.command == "switch":
+        if args.command == "switch" and not unresolved:
             marker.unlink(missing_ok=True)
         print(f"Already active: {desired_identifier} {state.get('bundle_version')}; no install or reboot attempted.")
+        if unresolved:
+            print("Previous attempt is unresolved: the one-shot marker and the pending record are kept.")
+            print("Check the phone (menu item 4) and, if needed, run a confirmed reset (menu item 3).")
         return 0
     if not args.execute:
         raise BuildError("installation requires the explicit --execute flag")
 
     if marker.exists():
         raise BuildError("one-shot marker already exists; inspect phone state before any retry")
+    # Same authoritative rules as the menu: the downgrade guard runs before the
+    # marker and before the first byte, and the pre-send binding record is
+    # required — an unpersisted state must stop the send, not be ignored.
+    previous_binding = app.load_binding(state)
+    # An unresolved attempt blocks this entry point too, for every direction:
+    # a revert package must not become an accidental way around the gate.
+    app.refuse_unresolved_attempt(state, label)
+    if args.direction == "forward":
+        app.refuse_downgrade_over_own_package(
+            state, desired_identifier, desired_version, label)
+    app.save_binding(
+        state, app.BINDING_PENDING,
+        identity={"bundle_identifier": desired_identifier, "bundle_version": desired_version},
+        live_before=app._protected_predecessor(previous_binding, state, state),
+        reason=f"standalone-{args.command}", required=True)
     marker.write_text("One IPCC send attempted; do not retry blindly.\n", encoding="utf-8")
     os.chmod(marker, stat.S_IRUSR | stat.S_IWUSR)
     try:
         await send_once(payload, expected_serial=str(state.get("udid", "")) or None)
     except (InstallRejectedError, PreTransferConnectionError):
+        # Refused before any byte reached the phone: the pre-send record is
+        # rolled back.  An unknown outcome keeps it "pending" on purpose.
         marker.unlink(missing_ok=True)
+        app.restore_binding(state, previous_binding)
         raise
     if args.command == "install":
         print("Installation proxy reported completion. No reboot was requested; reboot the phone manually once.")
@@ -501,27 +613,94 @@ async def run(args: argparse.Namespace) -> int:
         "phase": "install_complete",
         "identifiers_recorded": False,
     }
-    write_receipt(receipt_path, receipt)
+    # From here on the package has reached the phone: every diagnostic write is
+    # best-effort, because an auxiliary receipt must never decide whether the
+    # observed profile becomes durable.
+    receipt_problem = auxiliary_receipt(receipt_path, receipt)
     print("Installation proxy reported completion. Requesting one normal restart...")
     await restart_once(expected_serial=str(state.get("udid", "")) or None)
     receipt["phase"] = "restart_requested"
-    write_receipt(receipt_path, receipt)
+    receipt_problem = auxiliary_receipt(receipt_path, receipt) or receipt_problem
     print("Waiting for the same phone and carrier state after reboot...")
     after = await wait_for_verified_state(args, manifest, desired_identifier, desired_version,
                                           expected_serial=str(state.get("udid", "")) or None)
     if after is None:
         receipt["phase"] = "unconfirmed_after_restart"
         receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()
-        write_receipt(receipt_path, receipt)
+        receipt_problem = auxiliary_receipt(receipt_path, receipt) or receipt_problem
         print("UNCONFIRMED: no second install or restart was sent. Unlock the phone and run preflight.")
+        if receipt_problem:
+            print(f"ВНИМАНИЕ: служебная квитанция не сохранена ({receipt_problem}); телефон уже изменён.")
         return 3
     receipt["phase"] = "verified"
     receipt["after"] = safe_state(after)
     receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()
-    write_receipt(receipt_path, receipt)
-    marker.unlink(missing_ok=True)
+    receipt_problem = auxiliary_receipt(receipt_path, receipt) or receipt_problem
+    # The observed profile iOS reports is the only evidence behind a "bound"
+    # record.  It is required: a silently lost write would leave the ledger on
+    # the declared version and weaken the next downgrade guard.
+    # The observation is made durable before the BOUND publication: if that
+    # write fails, the next guard still knows which profile the phone reported.
+    # Both authoritative writes are attempted independently: a failure of the
+    # receipt must not discard an observation the phone actually reported, and a
+    # failure of the binding record must not hide the receipt that still carries
+    # the threshold.  Only a fully persisted pair is a success.
+    evidence_problem = None
+    try:
+        app.record_verified_evidence(after, after)
+    except app.BuildError as exc:
+        evidence_problem = str(exc)
+    bound_problem = None
+    try:
+        app.save_binding(after, app.BINDING_BOUND, identity=after,
+                         reason="install-verified", required=True, after_send=True)
+    except app.BuildError as exc:
+        bound_problem = str(exc)
+    if bound_problem is None:
+        app.discard_verified_evidence(after)
     print(f"Verified after reboot: {desired_identifier} {after.get('bundle_version')}.")
-    return 0
+    if evidence_problem is None and bound_problem is None:
+        marker.unlink(missing_ok=True)
+        if receipt_problem:
+            # The authoritative records are durable; only the switch log is missing.
+            print("ВНИМАНИЕ: служебная квитанция не сохранена "
+                  f"({receipt_problem}). Телефон уже изменён, запись привязки сохранена; "
+                  "повторная отправка не нужна.")
+        return 0
+    # Post-send failure: never report success, never claim the phone is
+    # untouched, and keep the marker so the next run cannot resend blindly.
+    print("ВНИМАНИЕ: iPhone уже изменён — после перезагрузки он показал "
+          f"{desired_identifier} {after.get('bundle_version')}, но локальные записи "
+          "сохранены не полностью.")
+    # Each combination says exactly what is durable, so the user is never told
+    # to reset when protection survived, and never told the SIM is free when
+    # nothing proves the outcome.
+    if bound_problem is not None and evidence_problem is not None:
+        print("  записи привязки НЕТ и квитанции проверки НЕТ: исход этой установки "
+              "не подтверждён ничем, поэтому следующая установка на эту SIM будет "
+              "считаться неразрешённой. Проверьте профиль (preflight) и выполните "
+              "подтверждённый сброс (пункт 3 меню).")
+    elif bound_problem is not None:
+        print("  записи привязки НЕТ, но квитанция проверки сохранена: наблюдённый "
+              f"профиль {after.get('bundle_identifier')} {after.get('bundle_version')} "
+              "защищён — более старая версия на эту SIM не установится. Сброс не "
+              "требуется; запись привязки восстановится следующей подтверждённой "
+              "проверкой.")
+    elif evidence_problem is not None:
+        print("  запись привязки сохранена: пакет привязан к этой SIM, защита от более "
+              "старой версии действует. Квитанция проверки — резервное подтверждение, "
+              "её отсутствие само по себе сброса не требует.")
+    # Neutral causes only: the lower-level messages carry generic advice written
+    # for the case where nothing was saved, and repeating it here would
+    # contradict the summary above when the other record did survive.
+    if bound_problem is not None:
+        print("  причина: запись привязки не записалась или не совпала при перечитывании.")
+    if evidence_problem is not None:
+        print("  причина: квитанция проверки не записалась или не совпала при перечитывании.")
+    if receipt_problem:
+        print(f"  служебная квитанция тоже не сохранена ({receipt_problem}).")
+    print("Повторную отправку не выполняйте; сначала проверьте состояние телефона.")
+    return 3
 
 
 def parser() -> argparse.ArgumentParser:
@@ -550,7 +729,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(run(args))
     except (BuildError, OSError, zipfile.BadZipFile, asyncio.TimeoutError, PyMobileDevice3Exception) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {scrub(exc)}", file=sys.stderr)
         return 2
 
 

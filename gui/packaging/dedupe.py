@@ -1,0 +1,140 @@
+"""Дедупликация одинаковых файлов внутри собранного бандла.
+
+Каталог профилей содержит ~71 % побайтово одинаковых файлов: один и тот же
+профиль встречается в разных семействах. Жёсткие ссылки дают одну копию
+содержимого на диске, не меняя ни путей, ни байтов: ядро читает файлы как
+обычно. Подпись накладывается после дедупликации.
+
+Запуск:
+    ../venv314build/bin/python -B packaging/dedupe.py dist/CarrierSelector.app
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import stat as stat_module
+import sys
+
+
+def _digest(path: str, size: int) -> str:  # noqa: ARG001 - размер уже отфильтрован
+    sha = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def _link_over(keeper: str, path: str) -> None:
+    """Атомарно подменяет path жёсткой ссылкой, не теряя оригинал при сбое.
+
+    os.link во временное имя, затем os.replace: если создание ссылки не
+    удалось, исходный файл остаётся на месте.
+    """
+    directory, name = os.path.split(path)
+    tmp = os.path.join(directory, f".dedupe-{os.getpid()}-{name[:80]}")
+    try:
+        os.link(keeper, tmp)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def dedupe(root: str, dry_run: bool = False) -> dict:
+    """Заменяет дубликаты жёсткими ссылками; возвращает статистику."""
+    if not os.path.isdir(root):
+        raise FileNotFoundError(root)
+    by_size: dict[int, list[str]] = {}
+    total = 0
+    unreadable = 0
+    walk_errors: list[OSError] = []
+    for base, _dirs, files in os.walk(root, onerror=walk_errors.append):
+        for name in files:
+            path = os.path.join(base, name)
+            if os.path.islink(path):
+                continue
+            try:
+                stat = os.stat(path)
+            except OSError:
+                # Нечитаемый файл — это не «нет дубликатов», а сбой обхода.
+                unreadable += 1
+                continue
+            by_size.setdefault(stat.st_size, []).append(path)
+            total += 1
+
+    saved_files = 0
+    saved_bytes = 0
+    failed = 0
+    for size, paths in by_size.items():
+        if size == 0 or len(paths) < 2:
+            continue
+        seen: dict[str, str] = {}
+        for path in paths:
+            try:
+                digest = _digest(path, size)
+            except OSError:
+                failed += 1
+                continue
+            keeper = seen.get(digest)
+            if keeper is None:
+                seen[digest] = path
+                continue
+            try:
+                keeper_stat = os.stat(keeper)
+                link_stat = os.stat(path)
+            except OSError:
+                failed += 1
+                continue
+            if (keeper_stat.st_ino == link_stat.st_ino
+                    and keeper_stat.st_dev == link_stat.st_dev):
+                continue  # уже связано: повторный запуск ничего не меняет
+            if stat_module.S_IMODE(keeper_stat.st_mode) != \
+                    stat_module.S_IMODE(link_stat.st_mode):
+                # Одинаковые байты, разные права: жёсткая ссылка их объединит.
+                failed += 1
+                continue
+            if dry_run:
+                saved_files += 1
+                saved_bytes += size
+                continue
+            try:
+                _link_over(keeper, path)
+            except OSError:
+                failed += 1
+                continue
+            saved_files += 1
+            saved_bytes += size
+    walk_failed = len(walk_errors)
+    return {"files": total, "linked": saved_files, "bytes": saved_bytes,
+            "failed": failed + unreadable + walk_failed,
+            "unreadable": unreadable, "walk_errors": walk_failed}
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print("укажите путь к .app или каталогу", file=sys.stderr)
+        return 2
+    root = argv[0]
+    dry = "--dry-run" in argv
+    try:
+        stats = dedupe(root, dry_run=dry)
+    except OSError as exc:
+        print(f"каталог недоступен: {exc}", file=sys.stderr)
+        return 2
+    mib = stats["bytes"] / (1024 * 1024)
+    print(f"файлов: {stats['files']}, сэкономлено ссылок: {stats['linked']}, "
+          f"{mib:.1f} МиБ{' (пробный прогон)' if dry else ''}")
+    if stats["failed"]:
+        print(f"не удалось обработать файлов: {stats['failed']}", file=sys.stderr)
+        if stats["walk_errors"]:
+            print(f"ошибок обхода каталога: {stats['walk_errors']}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

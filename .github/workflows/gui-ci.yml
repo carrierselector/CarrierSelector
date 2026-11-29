@@ -1,0 +1,310 @@
+# Финальный CI для четырёх платформ (v6.5.2).
+# Установка: скопировать в .github/workflows/gui-ci.yml вместе с release.yml
+# одним коммитом (release.yml переиспользует этот файл по пути
+# ./.github/workflows/gui-ci.yml, поэтому по отдельности они не работают).
+# Push и первый запуск — только после согласования владельцем.
+# Окно: macOS arm64/Intel и Linux (POSIX PTY), Windows — ConPTY плюс отдельный
+# консольный бинарник CarrierSelector-cli.exe.
+name: CarrierSelector GUI
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    paths:
+      - "gui/**"
+      - ".github/workflows/**"
+      - "carrier_app.py"
+      - "tools/**"
+      - "python_assets/**"
+      - "tests/**"
+
+concurrency:
+  group: gui-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.14"
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  tests:
+    name: Tests ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15-intel, windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r python_assets/requirements.txt
+      - name: Fetch verified carrier catalog
+        run: python tools/fetch_catalog.py
+      - name: Select a Python with Tk (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+          if python -c "import tkinter" 2>/dev/null; then
+            echo "GUI_PY=python" >> "$GITHUB_ENV"
+          else
+            # setup-python в этом случае без _tkinter: берём дистрибутивный python3.
+            sudo apt-get install -y python3-pip
+            /usr/bin/python3 -m pip install --break-system-packages -q \
+              -r python_assets/requirements.txt
+            echo "GUI_PY=/usr/bin/python3" >> "$GITHUB_ENV"
+          fi
+      - name: Check Tk in the interpreter
+        shell: bash
+        run: |
+          "${GUI_PY:-python}" - <<'PY'
+          import sys, tkinter
+          print(f"python {sys.version.split()[0]}, Tk {tkinter.TkVersion}")
+          if tkinter.TkVersion < 8.6:
+              raise SystemExit("нужен Tk не ниже 8.6: без него окно не собрать")
+          PY
+      - name: Core tests
+        run: python -m unittest discover -s tests -v
+      - name: GUI tests (Linux, виртуальный дисплей)
+        if: runner.os == 'Linux'
+        working-directory: gui
+        run: xvfb-run -a "$GUI_PY" -m unittest discover -s tests -t . -v
+      - name: GUI tests
+        if: runner.os != 'Linux'
+        working-directory: gui
+        run: python -m unittest discover -s tests -t . -v
+      - name: Both themes on this platform
+        working-directory: gui
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a "$GUI_PY" app.py --theme-report | tee themes.json
+          else
+            python app.py --theme-report | tee themes.json
+          fi
+          python - <<'PY'
+          import json
+          text = open("themes.json", encoding="utf-8").read()
+          payload = json.loads(text.split("THEMES ", 1)[1])
+          reports = payload["themes"]
+          assert payload["system"]["source"], payload["system"]
+          assert payload["theme"] in ("dark", "light"), payload
+          assert payload["theme"] == (payload["system"]["theme"] or "light"), payload
+          assert payload["follows_system"] is True, payload
+          assert "auto_theme" not in payload, payload
+          assert {item["theme"] for item in reports} == {"dark", "light"}
+          for item in reports:
+              assert item["contrast"]["text"] >= 4.5, item
+              assert item["contrast"]["dim"] >= 4.5, item
+              assert item["contrast"]["hint"] >= 4.5, item
+              assert item["contrast"]["ansi_min"] >= 4.5, item
+              assert item["contrast"]["scroll_thumb"] >= 3.0, item
+              assert item["widgets"]["text_cursor_width"] >= 1, item
+              assert item["logo"].endswith("-2x.png"), item
+          print("themes OK, system:", payload["system"])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: themes-${{ matrix.os }}
+          path: gui/themes.json
+
+  package:
+    name: Package ${{ matrix.label }}
+    needs: tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            label: macOS-ARM64
+            artifact: CarrierSelector-macOS-arm64
+            arch: arm64
+          - os: macos-15-intel
+            label: macOS-Intel
+            artifact: CarrierSelector-macOS-x86_64
+            arch: x86_64
+          - os: windows-2022
+            label: Windows-x64
+            artifact: CarrierSelector-Windows-x64
+            arch: ""
+          - os: ubuntu-24.04
+            label: Linux-x64
+            artifact: CarrierSelector-Linux-x64
+            arch: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r python_assets/requirements.txt pyinstaller==6.22.3
+      - name: Fetch verified carrier catalog
+        run: python tools/fetch_catalog.py
+      - name: Select a Python with Tk (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y python3-tk xvfb python3-pip
+          if python -c "import tkinter" 2>/dev/null; then
+            echo "GUI_PY=python" >> "$GITHUB_ENV"
+          else
+            /usr/bin/python3 -m pip install --break-system-packages -q \
+              -r python_assets/requirements.txt \
+              pyinstaller==6.22.3
+            echo "GUI_PY=/usr/bin/python3" >> "$GITHUB_ENV"
+          fi
+      - name: Check Tk in the interpreter
+        shell: bash
+        run: |
+          "${GUI_PY:-python}" - <<'PY'
+          import sys, tkinter
+          print(f"python {sys.version.split()[0]}, Tk {tkinter.TkVersion}")
+          if tkinter.TkVersion < 8.6:
+              raise SystemExit("нужен Tk не ниже 8.6: без него окно не собрать")
+          PY
+      - name: Build bundle (catalog, dedupe, sign)
+        env:
+          PYINSTALLER_CONFIG_DIR: ${{ runner.temp }}/pyi
+          CARRIER_SELECTOR_TARGET_ARCH: ${{ matrix.arch }}
+        working-directory: gui
+        shell: bash
+        run: PY="${GUI_PY:-python}" packaging/build_app.sh dist
+      - name: Verify signature after deduplication (macOS)
+        if: runner.os == 'macOS'
+        working-directory: gui
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(dist/*.app)
+          if [ ${#apps[@]} -eq 0 ]; then echo "нет .app"; exit 1; fi
+          for app in "${apps[@]}"; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+          done
+      - name: Smoke-test the built CLI
+        shell: bash
+        working-directory: gui
+        run: |
+          python - <<'PY'
+          import glob, os, subprocess, sys
+          found = []
+          for name in ("CarrierSelector-cli.exe", "CarrierSelector-cli", "CarrierSelector"):
+              found += glob.glob(f"dist/**/{name}", recursive=True)
+          found = [p for p in found if os.path.isfile(p) and os.access(p, os.X_OK)]
+          if not found:
+              print("no executable produced")
+              sys.exit(1)
+          env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
+          out = subprocess.run([found[0], "--cs-cli"], input=b"0\n",
+                               capture_output=True, env=env, timeout=240)
+          text = (out.stdout + out.stderr).decode("utf-8", "replace")
+          print(text[-600:])
+          if out.returncode != 0:
+              print(f"CLI завершился с кодом {out.returncode}")
+              sys.exit(1)
+          if "CarrierSelector v." not in text:
+              print("в выводе нет заголовка программы")
+              sys.exit(1)
+          PY
+      - name: Archive bundle
+        shell: bash
+        working-directory: gui
+        run: |
+          set -euo pipefail
+          # tar сохраняет жёсткие ссылки, права и symlink-структуру; ZIP
+          # разворачивает каждую ссылку в отдельный файл (551 МиБ вместо 245).
+          tar -czf "${ARTIFACT}.tar.gz" -C dist .
+          ls -l "${ARTIFACT}.tar.gz"
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+      - name: Verify freshly extracted artifact
+        shell: bash
+        working-directory: gui
+        run: |
+          set -euo pipefail
+          rm -rf out && mkdir -p out
+          tar -xzf "${ARTIFACT}.tar.gz" -C out
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            shopt -s nullglob
+            for app in out/*.app; do codesign --verify --deep --strict "$app"; done
+          fi
+          python - <<'PY'
+          import glob, os, pathlib, subprocess, sys
+
+          root = pathlib.Path("out")
+
+          # Полнота каталога: в каждой сборке 69 544 файла и 57 каталогов версий
+          # (состояние на 28.11.2026; при обновлении источника числа меняются
+          # вместе с catalog-manifest). Вариантов сборки без каталога нет.
+          full = True
+          catalogs = list(root.rglob("embedded_catalog"))
+          totals = []
+          for catalog in catalogs:
+              files = sum(1 for p in catalog.rglob("*") if p.is_file())
+              totals.append((catalog, files, sum(1 for p in catalog.iterdir() if p.is_dir())))
+          index = list(root.rglob("catalog.json"))
+          counts = ", ".join(f"{t} файлов/{v} версий" for _, t, v in totals) or "нет"
+          print(f"каталоги: {counts}; catalog.json: {bool(index)}")
+          if not index:
+              print("в артефакте нет catalog.json")
+              sys.exit(1)
+          if full:
+              if not catalogs:
+                  print("в полной сборке нет embedded_catalog")
+                  sys.exit(1)
+              # 69 544 / 57 — состояние каталога на 28.11.2026. Проверяется
+              # каждый найденный каталог, без порогов и исключений.
+              for catalog, files, versions in totals:
+                  if files != 69544 or versions != 57:
+                      print(f"каталог неполный: {catalog} — {files} файлов, {versions} версий")
+                      sys.exit(1)
+              # tar обязан сохранить жёсткие ссылки каталога: иначе распаковка
+              # займёт 551 МиБ вместо 245 МиБ и дедупликация пропадёт.
+              linked = sum(1 for p in catalogs[0].rglob("*")
+                           if p.is_file() and p.lstat().st_nlink > 1)
+              print(f"жёстких ссылок в каталоге: {linked} (ожидается не меньше 10000)")
+              if linked < 10000:
+                  print("архив потерял жёсткие ссылки каталога")
+                  sys.exit(1)
+          else:
+              linked = sum(1 for p in root.rglob("*")
+                           if p.is_file() and p.lstat().st_nlink > 1)
+              print(f"жёстких ссылок: {linked} (ожидается не меньше 100)")
+              if linked < 100:
+                  print("архив потерял жёсткие ссылки")
+                  sys.exit(1)
+
+          names = ("CarrierSelector-cli.exe", "CarrierSelector-cli", "CarrierSelector")
+          found = []
+          for name in names:
+              found += glob.glob(f"out/**/{name}", recursive=True)
+          found = [p for p in found if os.path.isfile(p) and os.access(p, os.X_OK)]
+          if not found:
+              print("в распакованном артефакте нет исполняемого файла")
+              sys.exit(1)
+          env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
+          out = subprocess.run([found[0], "--cs-cli"], input=b"0\n",
+                               capture_output=True, env=env, timeout=240)
+          text = (out.stdout + out.stderr).decode("utf-8", "replace")
+          if out.returncode != 0 or "CarrierSelector v." not in text:
+              print(text[-600:])
+              sys.exit(1)
+          print("распакованный артефакт работает")
+          PY
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: gui/${{ matrix.artifact }}.tar.gz
+
+  # Что CI не проверяет и требует ручного прогона:
+  # - нотаризация и Developer ID (нужен сертификат);
+  # - реальный iPhone: обнаружение, INSTALL, RESET;
+  # - Retina-чёткость значка глазами.

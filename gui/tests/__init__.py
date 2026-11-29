@@ -1,0 +1,1 @@
+"""Тесты прототипа GUI CarrierSelector."""

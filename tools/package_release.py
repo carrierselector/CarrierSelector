@@ -27,8 +27,11 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-APP_TOOLS = ("__init__.py", "build_selector_ipcc.py", "install_prepared_pair.py",
-             "read_phone_carrier_state.py")
+# Every tools.* module carrier_app imports must be shipped: device_lock is an
+# unconditional import (the cross-process device lock), so a Windows source
+# layout without it cannot start at all.
+APP_TOOLS = ("__init__.py", "build_selector_ipcc.py", "device_lock.py",
+             "install_prepared_pair.py", "read_phone_carrier_state.py")
 JUNK = {"__pycache__", ".DS_Store", "Thumbs.db", "desktop.ini"}
 
 
@@ -49,12 +52,39 @@ def sha256(path: Path) -> str:
 
 
 def copy(src: Path, dst: Path, executable: bool = False) -> None:
+    """Copy one release file, refusing a symlinked source.
+
+    ``shutil.copyfile`` follows links, so a link placed where a binary, a README
+    or a shipped source file is expected would turn external bytes into a normal
+    release file — outside the ``copytree`` guard.  The check runs BEFORE the
+    destination folder is created, so a refused copy leaves nothing behind.
+    """
+    if src.is_symlink():
+        raise SystemExit(f"отказ: файл выпуска является символической ссылкой: {src.name}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
     os.chmod(dst, 0o755 if executable else 0o644)
 
 
+def reject_symlinks(root: Path) -> None:
+    """Refuse a release input that contains symbolic links.
+
+    ``shutil.copytree`` follows links by default, so a link in the catalog or
+    the runtime tree silently pulls bytes from outside the audited folder into
+    the archive.  The check runs BEFORE the destination exists, so a refused
+    input leaves no partial output.  A ready macOS ``.app`` is never passed
+    through here, so its intentional framework links are unaffected.
+    """
+    if root.is_symlink():
+        raise SystemExit(f"отказ: вход выпуска является символической ссылкой: {root}")
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            relative = path.relative_to(root).as_posix()
+            raise SystemExit(f"отказ: в папке выпуска найдена символическая ссылка: {relative}")
+
+
 def copytree(src: Path, dst: Path) -> None:
+    reject_symlinks(src)
     shutil.copytree(src, dst, ignore=lambda _d, names: [n for n in names if n in JUNK or n.startswith("._")])
 
 
@@ -92,6 +122,29 @@ def zip_folder(folder: Path, archive: Path) -> None:
             raise SystemExit(f"broken entry in {archive.name}: {bad}")
 
 
+def release_folder(out: Path, version: str, label: str) -> Path:
+    """The release folder, proven to stay directly inside the output directory.
+
+    ``--label`` comes from the command line, so a value such as ``../x`` or an
+    absolute path must not place the tree (and the archive name derived from it)
+    outside the requested output directory.
+    """
+    if not label or not label.strip():
+        raise SystemExit("--label must not be empty")
+    if any(separator in label for separator in ("/", "\\")) or "\x00" in label:
+        raise SystemExit("отказ: метка выпуска не должна содержать разделители пути")
+    if label in (".", "..") or label.startswith(".") or label.startswith("~"):
+        raise SystemExit("отказ: метка выпуска не должна начинаться с точки или тильды")
+    if Path(label).is_absolute() or Path(label).name != label:
+        raise SystemExit("отказ: метка выпуска должна быть одним именем, а не путём")
+    root = out.resolve()
+    folder = (root / f"CarrierSelector v.{version} - {label}")
+    resolved = folder.resolve()
+    if resolved.parent != root:
+        raise SystemExit("отказ: папка выпуска вышла за каталог назначения")
+    return folder
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=["mac", "linux", "windows"])
@@ -106,7 +159,7 @@ def main(argv: list[str]) -> int:
     label = args.label or {"linux": "Linux x64", "windows": "Windows x64"}.get(args.kind)
     if not label:
         raise SystemExit("--label is required for mac")
-    folder = args.out / f"CarrierSelector v.{version} - {label}"
+    folder = release_folder(args.out, version, label)
     if folder.exists():
         shutil.rmtree(folder)
     folder.mkdir(parents=True)

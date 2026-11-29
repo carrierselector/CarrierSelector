@@ -1,0 +1,60 @@
+# Финальный релизный workflow (v6.5.2).
+# Установка: скопировать в .github/workflows/release.yml вместе с gui-ci.yml и
+# acceptance.yml одним коммитом — задания build и accept ссылаются на них.
+# Запускается только по тегу v* или вручную. Публикация — черновиком: тег, push
+# и запуск выполняются только после согласования владельцем.
+name: CarrierSelector release
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Тесты и сборка четырёх платформ — тот же workflow, без дублирования шагов.
+    uses: ./.github/workflows/gui-ci.yml
+
+  accept:
+    # Приёмка пользовательских ZIP: распаковка, подпись, SHA256.txt, каталог,
+    # зависимости, CLI, обе темы и окно на каждой из четырёх платформ.
+    uses: ./.github/workflows/acceptance.yml
+
+  publish:
+    name: Draft release
+    needs: [build, accept]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: CarrierSelector-*
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls -l
+          shopt -s nullglob
+          # Пользовательские ZIP и компактные tar.gz считаются вместе: в
+          # artifacts попадают только они, отчёты приёмки — .json и .log.
+          sha256sum ./*.zip ./*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      # Справочный вывод: жёсткие ссылки уже проверены гейтом в gui-ci.yml.
+      - name: Print hardlink counts (informational)
+        run: |
+          set -euo pipefail
+          cd artifacts
+          shopt -s nullglob
+          for archive in ./*.tar.gz; do
+            count=$(tar -tvzf "$archive" | grep -c " link to " || true)
+            echo "== $archive: жёстких ссылок $count"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: artifacts/SHA256SUMS.txt

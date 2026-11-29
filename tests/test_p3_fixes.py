@@ -121,8 +121,11 @@ class MarkerTests(unittest.IsolatedAsyncioTestCase):
                 manifest = {'selector_sha256': 's', 'packages': [{'role': 'forward', 'bundle_identifier': 'com.apple.test',
                                                                    'bundle_version': '1', 'sha256': 'x'}]}
                 args = argparse.Namespace(pair=root, state_dir=root, slot='one', direction='forward', command='switch', execute=True)
-                state = {'udid': 'mock-device', 'bundle_identifier': 'com.apple.other', 'bundle_version': '1'}
-                with mock.patch.object(installer, 'load_manifest', return_value=manifest), \
+                state = {'udid': 'mock-device', 'imsi': '250011234567890',
+                         'iccid': '8970101234567890123',
+                         'bundle_identifier': 'com.apple.other', 'bundle_version': '1'}
+                with mock.patch('carrier_app.state_root', return_value=root), \
+                        mock.patch.object(installer, 'load_manifest', return_value=manifest), \
                         mock.patch.object(installer, 'inspect_package', return_value=b'payload'), \
                         mock.patch.object(installer, 'read_state', mock.AsyncMock(return_value=state)), \
                         mock.patch.object(installer, 'check_state'), \
@@ -137,8 +140,11 @@ class MarkerTests(unittest.IsolatedAsyncioTestCase):
             manifest = {'selector_sha256': 's', 'packages': [{'role': 'forward', 'bundle_identifier': 'com.apple.test',
                                                                'bundle_version': '1', 'sha256': 'x'}]}
             args = argparse.Namespace(pair=root, state_dir=root, slot='one', direction='forward', command='switch', execute=True)
-            state = {'udid': 'mock-device', 'bundle_identifier': 'com.apple.other', 'bundle_version': '1'}
-            with mock.patch.object(installer, 'load_manifest', return_value=manifest), \
+            state = {'udid': 'mock-device', 'imsi': '250011234567890',
+                     'iccid': '8970101234567890123',
+                     'bundle_identifier': 'com.apple.other', 'bundle_version': '1'}
+            with mock.patch('carrier_app.state_root', return_value=root), \
+                    mock.patch.object(installer, 'load_manifest', return_value=manifest), \
                     mock.patch.object(installer, 'inspect_package', return_value=b'payload'), \
                     mock.patch.object(installer, 'read_state', mock.AsyncMock(return_value=state)), \
                     mock.patch.object(installer, 'check_state'), \

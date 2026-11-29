@@ -206,7 +206,13 @@ class EndToEnd(unittest.TestCase):
 
     # ---- the v5.5 dead end: an unconfirmed attempt blocked the plan forever --
 
-    def test_unconfirmed_attempt_can_be_retried_with_explicit_retry(self):
+    def test_unconfirmed_attempt_blocks_retry_until_it_is_resolved(self):
+        """R5: RETRY поверх неизвестного исхода не выполняется (осознанно).
+
+        Раньше здесь ожидалась вторая отправка. Отправка поверх неизвестного
+        результата может удалить привязку, поэтому даже тот же самый пакет
+        ждёт проверки (пункт 4) или подтверждённого сброса (пункт 3).
+        """
         phone = FakePhone(sims=[sim("kOne", MTS)], behaviours=["ignore"])
         result, out = self.install(phone, ["Telia dk 68", "1", "INSTALL"])
         self.assertEqual(result, 3, out)
@@ -214,23 +220,24 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("сейчас MTS_ru 73.0", out)
         self.assertEqual(len(self.markers()), 1)
 
-        # Declining keeps the phone untouched.
-        result, out = self.install(phone, ["Telia dk 68", "1", "INSTALL", "Q"])
-        self.assertEqual(result, 0, out)
-        self.assertIn("такой же план уже запускался", out)
-        self.assertIn("Отменено; телефон не изменён.", out)
-        self.assertEqual(len(phone.sent_selectors), 1)
+        with self.assertRaises(carrier_app.BuildError) as caught:
+            self.install(phone, ["Telia dk 68", "1", "INSTALL", "RETRY"])
+        message = str(caught.exception)
+        self.assertIn("результат неизвестен", message)
+        self.assertIn("Пункт 4 только читает телефон", message)
+        self.assertIn("пункт 3", message)
+        self.assertIn("Телефон не изменён", message)
+        self.assertEqual(len(phone.sent_selectors), 1, "второй отправки не было")
+        self.assertEqual(len(self.markers()), 1, "маркер прежней попытки не удалён")
+        self.assertEqual(phone.sims[0].bundle, "com.apple.MTS_ru")
 
-        # RETRY sends the same package once more; now iOS applies it.
-        result, out = self.install(phone, ["Telia dk 68", "1", "INSTALL", "RETRY"])
-        self.assertEqual(result, 0, out)
-        self.assertEqual(len(phone.sent_selectors), 2)
-        self.assertEqual(phone.sims[0].bundle, "com.apple.Telia_dk")
-        self.assertEqual(self.markers(), [])
-        receipts = list(self.root.glob("*-install-result.json"))
-        self.assertEqual(len(receipts), 2, "the first receipt is kept as evidence")
+        # Подтверждённый сброс (пункт 3) снимает запрет на новую установку.
+        state = {"slot": "kOne", "imsi": MTS["imsi"], "iccid": MTS["iccid"]}
+        carrier_app.save_binding(state, carrier_app.BINDING_UNBOUND, reason="reset-confirmed")
+        carrier_app.refuse_unresolved_attempt(state, "Telia_dk 68.0")
 
-    def test_marker_left_by_v54_or_v55_no_longer_dead_ends(self):
+    def test_unresolved_attempt_is_reported_not_a_silent_dead_end(self):
+        """Маркер прежних версий больше не «глухой тупик», но и не пропуск."""
         phone = FakePhone(sims=[sim("kOne", MTS)], behaviours=["ignore"])
         self.install(phone, ["Telia dk 68", "1", "INSTALL"])
         marker = self.markers()[0]
@@ -238,13 +245,19 @@ class EndToEnd(unittest.TestCase):
         data = json.loads(receipt.read_text(encoding="utf-8"))
         data["phase"] = "partially_installed"  # what the 20:48 v5.4 run left behind
         receipt.write_text(json.dumps(data), encoding="utf-8")
-        result, out = self.install(phone, ["Telia dk 68", "1", "INSTALL", "RETRY"])
-        self.assertEqual(result, 0, out)
-        self.assertIn("отправлена только часть пакетов", out)
+        with self.assertRaises(carrier_app.BuildError) as caught:
+            self.install(phone, ["Telia dk 68", "1", "INSTALL", "RETRY"])
+        self.assertIn("результат неизвестен", str(caught.exception))
+        self.assertEqual(len(phone.sent_selectors), 1)
 
     def test_corrupted_cached_package_is_rebuilt(self):
         phone = FakePhone(sims=[sim("kOne", MTS)], behaviours=["ignore"])
         self.install(phone, ["Telia dk 68", "1", "INSTALL"])
+        # Запрет снимает подтверждённый сброс; здесь он записан напрямую,
+        # потому что предмет теста — пересборка повреждённого кэша пакета.
+        carrier_app.save_binding(
+            {"slot": "kOne", "imsi": MTS["imsi"], "iccid": MTS["iccid"]},
+            carrier_app.BINDING_UNBOUND, reason="reset-confirmed")
         for ipcc in (self.root / "packages").rglob("*.ipcc"):
             ipcc.write_bytes(b"damaged")
         for marker in self.markers():
@@ -456,7 +469,12 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(phone.sent_selectors), 1, "nothing may be sent")
         self.assertEqual(phone.sims[0].bundle, "com.apple.Vodafone_ro")
 
-    def test_restore_first_then_older_package_installs(self):
+    def test_restore_then_older_package_needs_a_return_first(self):
+        """Menu item 7 sends the original profile back as a package, so the SIM
+        carries a user package again and iOS still compares versions: a lower
+        version is refused, with the working order in the message.  Before this
+        change the identifier match with the saved original bypassed the gate —
+        a fail-open for exactly the state that deletes the incoming bundle."""
         # iOS 27.2.1 ships MTS_ru 73.0 as the built-in profile of this iPhone 15 Pro.
         phone = FakePhone(product="iPhone16,1", hardware="D83AP",
                           sims=[sim("kOne", MTS, "com.apple.MTS_ru", "73.0")])
@@ -464,9 +482,13 @@ class EndToEnd(unittest.TestCase):
         result, out = self.run_action(carrier_app.restore_interactive, phone, ["RESTORE"])
         self.assertEqual(result, 0, out)
         self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.MTS_ru", "73.0"))
-        result, out = self.install(phone, ["Telia dk", "1", "INSTALL"])
-        self.assertEqual(result, 0, out)
-        self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.Telia_dk", "68.0"))
+        sends_before = len(phone.sent_selectors)
+        with self.assertRaisesRegex(carrier_app.BuildError,
+                                    r"пакет исходного профиля MTS_ru 73\.0.*"
+                                    r"более старая версия.*пункт 3"):
+            self.install(phone, ["Telia dk", "1"])
+        self.assertEqual(len(phone.sent_selectors), sends_before, "nothing may be sent")
+        self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.MTS_ru", "73.0"))
 
     def test_restore_on_older_ios_returns_its_own_version(self):
         phone = FakePhone(product="iPhone16,1", hardware="D83AP", ios="27.0.1", build="24A341",
@@ -694,6 +716,7 @@ class ResetToBuiltIn(unittest.TestCase):
 
     setUp = EndToEnd.setUp
     run_action = EndToEnd.run_action
+    markers = EndToEnd.markers
 
     def reset(self, phone, answers):
         return self.run_action(carrier_app.reset_interactive, phone, answers)
@@ -709,6 +732,166 @@ class ResetToBuiltIn(unittest.TestCase):
     def bound(ids=MTS, bundle="com.apple.Telia_dk", version="68.0", system=("com.apple.MTS_ru", "73.0")):
         """A SIM with a user package bound to it (installed by anything)."""
         return Sim(slot="kOne", bundle=bundle, version=version, system=system, user_active=True, **ids)
+
+    def run_reported_sequence(self, stale_original: bool) -> str:
+        """4PDA report: Vodafone_tr 73.0 -> item 3 RESET -> built-in MTS_ru 73.0
+        -> Telia_dk 68.0 must install, not be refused as a downgrade.
+
+        stale_original models the phone-side state that actually triggers the
+        report: the saved original names the installed Vodafone_tr 73.0 (state
+        folder lost, install from another computer, SIM re-selection).  With a
+        correct original the pre-fix code allowed the same install.
+        """
+        phone = self.phone15(sims=[sim("kOne", MTS, "com.apple.MTS_ru", "73.0")])
+        result, out = self.run_action(carrier_app.install_interactive, phone,
+                                      ["Vodafone tr", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+        self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.Vodafone_tr", "73.0"))
+        if stale_original:
+            path = carrier_app.baseline_path(phone.sims[0].state() if hasattr(phone.sims[0], "state")
+                                             else {"slot": "kOne", **MTS, "imsi": MTS["imsi"],
+                                                   "iccid": MTS["iccid"]})
+            record = json.loads(path.read_text(encoding="utf-8"))
+            record["original"] = {"bundle_identifier": "com.apple.Vodafone_tr", "bundle_version": "73.0"}
+            path.write_text(json.dumps(record), encoding="utf-8")
+        result, out = self.reset(phone, ["RESET"])
+        self.assertEqual(result, 0, out)
+        self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.MTS_ru", "73.0"))
+        self.assertFalse(phone.sims[0].user_active)
+        result, out = self.run_action(carrier_app.install_interactive, phone, ["Telia dk", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+        self.assertNotIn("более старая версия", out)
+        self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.Telia_dk", "68.0"))
+        return out
+
+    def test_reported_4pda_reset_then_older_package_installs(self):
+        self.run_reported_sequence(stale_original=False)
+
+    def test_reported_4pda_sequence_with_a_stale_original(self):
+        self.run_reported_sequence(stale_original=True)
+
+    def test_restore_then_reset_then_older_package_installs(self):
+        """The complete working order a refusal now points to: the returned
+        package is removed by item 3, and only then is a lower version sent."""
+        phone = self.phone15()
+        result, out = self.run_action(carrier_app.install_interactive, phone,
+                                      ["Vodafone tr", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+        result, out = self.run_action(carrier_app.restore_interactive, phone, ["RESTORE"])
+        self.assertEqual(result, 0, out)
+        with self.assertRaises(carrier_app.BuildError):
+            self.run_action(carrier_app.install_interactive, phone, ["Telia dk", "1"])
+        # The simulator derives "user package" from identity alone, which is the
+        # equality the guard must not trust: a restored package IS a package.
+        phone.sims[0].user_active = True
+        result, out = self.reset(phone, ["RESET"])
+        self.assertEqual(result, 0, out)
+        result, out = self.run_action(carrier_app.install_interactive, phone, ["Telia dk", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+        self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.Telia_dk", "68.0"))
+
+    def test_reset_without_observed_reboot_does_not_authorize_a_downgrade(self):
+        """Result 3 says the return is not final, so the binding must not be
+        written as unbound — otherwise a lower version would be let through."""
+        phone = self.phone15()
+        result, out = self.run_action(carrier_app.install_interactive, phone,
+                                      ["Vodafone tr", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+
+        async def no_reboot(*args, **kwargs):
+            return False
+
+        with mock.patch("carrier_app.wait_for_reboot", no_reboot):
+            result, out = self.reset(phone, ["RESET"])
+        self.assertEqual(result, 3, out)
+        self.assertIn("Перезагрузка не обнаружена", out)
+        state = dict(MTS, slot="kOne")
+        binding = carrier_app.load_binding(state)
+        self.assertNotEqual(binding["status"], carrier_app.BINDING_UNBOUND)
+        with self.assertRaises(carrier_app.BuildError):
+            self.run_action(carrier_app.install_interactive, phone, ["Telia dk", "1"])
+
+    def test_second_sim_without_connection_during_reset_does_not_crash(self):
+        """The first reset is already sent; a failed reconnect for the second
+        SIM must be reported, not interrupt the handling of the first one."""
+        phone = self.phone15(sims=[sim("kOne", MTS), sim("kTwo", MTS_OTHER)])
+
+        async def no_reconnect(*args, **kwargs):
+            return False
+
+        with mock.patch("carrier_app.wait_for_selected_lines_by_digest", no_reconnect):
+            result, out = self.reset(phone, ["1", "RESET"])
+        self.assertIn("пакет не отправлен", out)
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(phone.resets, 1, "only the first SIM was reset")
+        self.assertEqual(phone.restarts, 1, "the sent reset still gets its reboot")
+
+    def test_uncertain_rollback_does_not_lower_the_protected_version(self):
+        """bound 73.0 with the SIM already reporting 74.0, then an uncertain
+        menu-7 send: the record must keep 74.0, so the same lower request stays
+        refused.  Before this fix the pending record dropped back to 73.0."""
+        phone = self.phone15()
+        result, out = self.run_action(carrier_app.install_interactive, phone,
+                                      ["Vodafone tr", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+        phone.sims[0].version = "74.0"  # the phone reports the drift
+        with self.assertRaises(carrier_app.BuildError):
+            self.run_action(carrier_app.install_interactive, phone, ["Vodafone ro", "1"])
+
+        async def lost(*args, **kwargs):
+            raise install_prepared_pair.InstallResultUnknownError("result lost")
+
+        async def no_reconnect(*args, **kwargs):
+            return False
+
+        with mock.patch("carrier_app.send_once", lost), \
+                mock.patch("carrier_app.wait_for_selected_lines", no_reconnect):
+            result, out = self.run_action(carrier_app.restore_interactive, phone, ["RESTORE"])
+        self.assertEqual(result, 3, out)
+        state = carrier_app.load_binding(dict(MTS, slot="kOne"))
+        self.assertEqual(state["status"], carrier_app.BINDING_PENDING)
+        self.assertEqual(state["live_before"]["bundle_version"], "74.0")
+        with self.assertRaises(carrier_app.BuildError):
+            self.run_action(carrier_app.install_interactive, phone, ["Vodafone ro", "1"])
+
+    def test_binding_record_failure_sends_nothing(self):
+        """The pre-send record is required: if it cannot be stored, no package
+        may reach the phone, because a lost send would later look unbound."""
+        phone = self.phone15()
+        with mock.patch("carrier_app._write_binding_record", return_value=False):
+            with self.assertRaisesRegex(carrier_app.BuildError, "установка не начата"):
+                self.run_action(carrier_app.install_interactive, phone, ["Telia dk", "1", "INSTALL"])
+        self.assertEqual(phone.sent_selectors, [])
+        self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.MTS_ru", "73.0"))
+        self.assertEqual(phone.restarts, 0)
+        self.assertEqual(self.markers(), [])
+
+    def test_two_sims_keep_independent_bindings_and_originals(self):
+        """Две линии: у каждой свой журнал привязки и свой исходный профиль,
+        сброс одной не трогает запись и исходник другой."""
+        phone = self.phone15(sims=[sim("kOne", MTS), sim("kTwo", MTS_OTHER)])
+        result, out = self.run_action(carrier_app.install_interactive, phone,
+                                      ["1", "MTN cy", "1", "Telia dk 68", "1", "INSTALL"])
+        self.assertEqual(result, 0, out)
+        self.assertEqual([s.bundle for s in phone.sims], ["com.apple.MTN_cy", "com.apple.Telia_dk"])
+        baselines = sorted((self.root / "baselines").glob("*.json"))
+        bindings = sorted((self.root / "bindings").glob("*.json"))
+        self.assertEqual((len(baselines), len(bindings)), (2, 2))
+        originals = {path: path.read_bytes() for path in baselines}
+        self.assertEqual({json.loads(path.read_text())["status"] for path in bindings},
+                         {carrier_app.BINDING_BOUND})
+        result, out = self.reset(phone, ["3", "RESET"])  # только вторая SIM
+        self.assertEqual(result, 0, out)
+        first = carrier_app.selector_digest({"imsi": MTS["imsi"], "iccid": MTS["iccid"]})
+        second = carrier_app.selector_digest({"imsi": MTS_OTHER["imsi"], "iccid": MTS_OTHER["iccid"]})
+        self.assertNotEqual(first, second, "у линий должны быть разные журналы")
+        statuses = {path.stem: json.loads(path.read_text())["status"] for path in bindings}
+        self.assertEqual(statuses, {
+            first: carrier_app.BINDING_BOUND,
+            second: carrier_app.BINDING_UNBOUND,
+        }, "сброс второй линии не должен менять статус первой")
+        for path, before in originals.items():
+            self.assertEqual(path.read_bytes(), before, "исходный профиль для пункта 7 не менялся")
 
     def test_reset_explanation_names_the_proven_limit(self):
         """The prompt must not promise the built-in profile: name and version
@@ -738,8 +921,12 @@ class ResetToBuiltIn(unittest.TestCase):
         result, out = self.run_action(carrier_app.install_interactive, phone, ["Telia dk", "1", "INSTALL"])
         self.assertEqual(result, 0, out)
         self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.Telia_dk", "68.0"))
+        baseline = next((self.root / "baselines").glob("*.json"))
+        rollback_bytes = baseline.read_bytes()
         result, out = self.reset(phone, ["RESET"])
         self.assertEqual(result, 0, out)
+        # Menu item 7 still needs the immutable original record after a reset.
+        self.assertEqual(baseline.read_bytes(), rollback_bytes)
         self.assertEqual((phone.sims[0].bundle, phone.sims[0].version), ("com.apple.MTS_ru", "73.0"))
         self.assertFalse(phone.sims[0].user_active)
         self.assertEqual((phone.resets, phone.restarts), (1, 2))

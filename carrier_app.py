@@ -20,6 +20,7 @@ import shutil
 import sys
 import traceback
 import unicodedata
+import uuid
 import warnings
 import zipfile
 
@@ -236,18 +237,57 @@ def scrub(text: object) -> str:
     return _PRIVATE_HEX.sub("<скрыто>", value)
 
 
+def _app_bundle(path: Path) -> Path | None:
+    """The macOS `.app` bundle that contains *path*, if any.
+
+    Logs must never be written inside a signed bundle: `CarrierSelector.app` is
+    sealed by its signature, and any new file there breaks the seal and may be
+    unwritable.  For a frozen macOS build the program folder is therefore the
+    directory next to the bundle, not `Contents/MacOS`.
+    """
+    for parent in path.parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def _inside_app_bundle(path: Path) -> bool:
+    """True when *path* (after resolving links) lands inside our own bundle."""
+    if not getattr(sys, "frozen", False) or sys.platform != "darwin":
+        return False
+    bundle = _app_bundle(Path(sys.executable).resolve())
+    if bundle is None:
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return resolved == bundle or bundle in resolved.parents
+
+
 def program_root() -> Path:
     """The folder the user unpacked: next to the CarrierSelector binary
-    (macOS/Linux), next to CarrierSelector.cmd (Windows) or start.py (Python)."""
+    (macOS/Linux), next to CarrierSelector.cmd (Windows) or start.py (Python).
+
+    On macOS a frozen build lives inside `CarrierSelector.app`, so the program
+    folder is the one beside the bundle.  Windows and Linux keep the executable
+    folder; a plain Python run keeps the source folder.
+    """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        executable = Path(sys.executable).resolve()
+        if sys.platform == "darwin":
+            bundle = _app_bundle(executable)
+            if bundle is not None:
+                return bundle.parent
+        return executable.parent
     here = Path(__file__).resolve().parent
     if here.name == "app" and (here.parent / "CarrierSelector.cmd").is_file():
         return here.parent
     return here
 
 
-_LOG_DIRS: dict[tuple[str, str], Path] = {}
+_LOG_DIRS: dict[str, Path] = {}
+_LOG_UNUSABLE: set[str] = set()
 
 
 def _writable_dir(path: Path) -> bool:
@@ -261,33 +301,122 @@ def _writable_dir(path: Path) -> bool:
         return False
 
 
+def _appendable(path: Path) -> bool:
+    """The daily file itself must accept a record: mode 0400 loses writes."""
+    try:
+        with path.open("a", encoding="utf-8"):
+            return True
+    except OSError:
+        return False
+
+
+def _log_name() -> str:
+    return f"carrierselector-{datetime.now():%Y-%m-%d}.log"
+
+
+class LogUnavailable(RuntimeError):
+    """Neither the program folder nor the data folder can hold the log."""
+
+
+def _safe_log_file(path: Path) -> bool:
+    """Today's file must not resolve into our own signed bundle."""
+    return not _inside_app_bundle(path)
+
+
+def _usable_log_dir(path: Path) -> bool:
+    """Directory may be used: outside the bundle, writable, file appends."""
+    if _inside_app_bundle(path):
+        return False
+    if not _writable_dir(path):
+        return False
+    if not _safe_log_file(path / _log_name()):
+        return False
+    return _appendable(path / _log_name())
+
+
 def log_dir() -> Path:
-    """logs inside the program folder; the private data folder only when the
-    program folder is read-only (a mounted disk image, a protected folder)."""
-    preferred, fallback = program_root() / "logs", state_root() / "logs"
-    key = (str(preferred), str(fallback))
-    if key not in _LOG_DIRS:
-        _LOG_DIRS[key] = preferred if _writable_dir(preferred) else fallback
+    """`logs` beside the program (beside `CarrierSelector.app` on macOS).
+
+    The system data folder is used only when the program folder cannot serve the
+    log: a read-only image, a protected folder, a directory or today's file that
+    refuses writes, or a `logs` or daily file link that resolves into the signed
+    bundle.  When both places are unusable, `LogUnavailable` is raised so the
+    caller reports an honest state instead of a path that would not be written.
+    The decision is cached so one run cannot scatter its log between two folders.
+    """
+    preferred = program_root() / "logs"
+    key = str(preferred)
+    cached = _LOG_DIRS.get(key)
+    if cached is not None:
+        return cached
+    if key not in _LOG_UNUSABLE and _usable_log_dir(preferred):
+        _LOG_DIRS[key] = preferred.resolve()
+        return _LOG_DIRS[key]
+    _LOG_UNUSABLE.add(key)
+    fallback = state_root() / "logs"
+    if not _usable_log_dir(fallback):
+        raise LogUnavailable(
+            "ни каталог программы, ни папка служебных данных не принимают запись")
+    _LOG_DIRS[key] = fallback.resolve()
     return _LOG_DIRS[key]
 
 
 def log_path() -> Path:
-    return log_dir() / f"carrierselector-{datetime.now():%Y-%m-%d}.log"
+    return log_dir() / _log_name()
+
+
+def log_location() -> str:
+    """Absolute path of the working log; an honest note when none can be used."""
+    try:
+        return str(log_path())
+    except Exception as exc:
+        reason = str(exc) or "нет доступа"
+        return f"недоступен ({reason})"
+
+
+def _forget_log_dir() -> None:
+    """Mark the program folder unusable so the next attempt uses the fallback."""
+    key = str(program_root() / "logs")
+    _LOG_UNUSABLE.add(key)
+    _LOG_DIRS.pop(key, None)
+
+
+def _reset_log_dirs() -> None:
+    """Drop cached decisions (tests and diagnostics only)."""
+    _LOG_DIRS.clear()
+    _LOG_UNUSABLE.clear()
 
 
 def log(event: str, **fields: object) -> None:
-    """Append one sanitized diagnostic line; logging must never break the app."""
+    """Append one sanitized diagnostic line; logging must never break the app.
+
+    If the chosen file refuses the write (for example today's log was made
+    read-only after the decision was cached), one retry uses the fallback folder
+    instead of silently losing the record.
+    """
     try:
-        path = log_path()
-        make_private_dir(path.parent)
         record = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   "version": APP_VERSION, "event": event}
         record.update({key: scrub(value) if isinstance(value, str) else value
                        for key, value in fields.items()})
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(scrub(json.dumps(record, ensure_ascii=False, default=str)) + "\n")
+        line = scrub(json.dumps(record, ensure_ascii=False, default=str)) + "\n"
     except Exception:
-        pass
+        return
+    for attempt in (0, 1):
+        try:
+            path = log_path()
+            if not _safe_log_file(path):
+                # Today's file was replaced by a link into the bundle: never write there.
+                _forget_log_dir()
+                continue
+            make_private_dir(path.parent)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+            return
+        except Exception:
+            if attempt:
+                return
+            _forget_log_dir()
 
 
 def log_overview(overview: dict[str, object]) -> None:
@@ -332,8 +461,8 @@ def explain_error(exc: BaseException) -> str:
         return ("iPhone не ответил вовремя. Проверьте кабель, разблокируйте iPhone "
                 "и повторите действие.")
     if isinstance(exc, (BuildError, RuntimeError)):
-        return str(exc)
-    return f"{type(exc).__name__}: {exc}"
+        return scrub(exc)
+    return scrub(f"{type(exc).__name__}: {exc}")
 
 
 def load_catalog() -> dict[str, object]:
@@ -621,22 +750,520 @@ def _offer_sort_key(row: dict[str, object]) -> tuple[str, tuple[int, ...], str]:
     return name, version, str(row.get("key", ""))
 
 
+BINDING_FILE = "bindings"
+BINDING_PENDING = "pending"    # we started a send; the outcome is not confirmed
+BINDING_BOUND = "bound"        # our package was accepted by iOS
+BINDING_UNBOUND = "unbound"    # the iPhone log confirmed the binding was deleted
+# Квитанция проверки: наблюдённый iPhone профиль этой SIM, записанный ДО
+# публикации bound. Если публикация не удалась, порог проверки не теряется.
+VERIFIED_SUFFIX = ".verified.json"
+VERIFIED_PHASE = "verified_binding_pending"
+
+
+def binding_path(state: dict[str, object]) -> Path:
+    return state_root() / BINDING_FILE / f"{selector_digest(state)}.json"
+
+
+def evidence_path(state: dict[str, object]) -> Path:
+    """Квитанция проверки этой SIM: отдельный файл, а не поле статуса."""
+    return state_root() / BINDING_FILE / f"{selector_digest(state)}{VERIFIED_SUFFIX}"
+
+
+# Блокировка устройства живёт в tools/device_lock.py: её использует и это
+# приложение, и отдельные инструменты, которые тоже меняют телефон.
+from tools.device_lock import (  # noqa: E402  (после определения BuildError)
+    DEVICE_LOCK_FILE, DeviceBusyError, _lock_exclusive, _unlock,
+    busy_message as _device_busy_message, device_lock_path, device_operation_lock,
+    lock_held as device_lock_held, serialized_device_operation,
+)
+
+
+class BindingRecordError(BuildError):
+    """A binding record for this SIM exists but cannot be used.
+
+    Absence of a record is a known state and keeps the rule of 6.5.1.  An
+    unreadable, unparsable or inconsistent record is a DIFFERENT state: the
+    authoritative ledger of this SIM can no longer answer whether a package of
+    ours is bound, so a lower version must not be allowed on a guess.
+    """
+
+
+def _evidence_unreadable_message(reason: str) -> str:
+    return (
+        f"файл подтверждённого наблюдения этой SIM {reason}. В нём лежит профиль, "
+        "который iPhone показал после установки, и именно он защищает от установки более "
+        "старой версии. Пока файл не прочитан, такая установка запрещена. Телефон не "
+        "изменён. Порядок: сначала выполните сброс (пункт 3); если это невозможно, "
+        "переименуйте в .bak только файл этой SIM с окончанием "
+        f"{VERIFIED_SUFFIX} в папке {BINDING_FILE} и повторите."
+    )
+
+
+def _binding_unreadable_message(reason: str) -> str:
+    return (
+        f"файл состояния привязки этой SIM {reason}. Проверить, примет ли iOS новый пакет "
+        "поверх неизвестного состояния, нельзя: он может удалить его и вернуть встроенный "
+        "профиль. Телефон не изменён. Порядок: сначала выполните сброс (пункт 3); если это "
+        "невозможно, уберите из папки bindings в папке состояния только файл этой SIM "
+        "(переименуйте его в .bak) и повторите. Остальные записи удалять не нужно: они "
+        "защищают другие SIM. После удаления записи программа не знает, какой пакет стоит "
+        "на этой SIM, но установка снова станет возможной."
+    )
+
+
+def load_binding(state: dict[str, object]) -> dict[str, object] | None:
+    """Binding state of THIS SIM, or None when no record exists.
+
+    Kept apart from the immutable original-profile record: the baseline answers
+    "what to return to" for menu item 7, the binding answers "is a user package
+    bound to the SIM now".  Mixing them made a return rewrite the rollback data.
+
+    An existing record that cannot be read raises ``BindingRecordError``
+    instead of returning None: ``None`` means "this SIM was never seen by 6.5.2"
+    and opens the legacy permissive path, which an unreadable file must not do.
+    The selector digest is part of the file name, so a record carrying another
+    digest is corruption, not information about a different SIM.
+    """
+    path = binding_path(state)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise BindingRecordError(_binding_unreadable_message("не читается")) from None
+    except UnicodeDecodeError:
+        # Не UTF-8 — тоже нечитаемая авторитетная запись, а не повод разрешать.
+        raise BindingRecordError(_binding_unreadable_message("повреждён")) from None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise BindingRecordError(_binding_unreadable_message("повреждён")) from None
+    if not isinstance(data, dict) or data.get("selector_sha256") != selector_digest(state):
+        raise BindingRecordError(_binding_unreadable_message("не соответствует этой SIM"))
+    if data.get("status") not in (BINDING_PENDING, BINDING_BOUND, BINDING_UNBOUND):
+        raise BindingRecordError(_binding_unreadable_message("содержит неизвестное состояние"))
+    return data
+
+
+def _write_binding_record(state: dict[str, object], record: dict[str, object]) -> bool:
+    path = binding_path(state)
+    try:
+        make_private_dir(path.parent)
+        write_receipt(path, record)
+    except OSError:
+        return False
+    return True
+
+
+def clear_binding(state: dict[str, object]) -> None:
+    with contextlib.suppress(OSError):
+        binding_path(state).unlink(missing_ok=True)
+
+
+def _new_attempt() -> str:
+    """Идентификатор попытки: случайный, поэтому не повторяется никогда.
+
+    Счётчик, сброшенный в 1 после подтверждённого сброса, мог бы совпасть со
+    старой квитанцией проверки, удаление которой не удалось. Случайный токен
+    такой возможности не даёт, а монотонность проверять не нужно.
+    """
+    return uuid.uuid4().hex
+
+
+def _identity_ok(value: object) -> bool:
+    """Идентификатор и упорядочиваемая версия — минимальный корректный профиль."""
+    if not isinstance(value, dict):
+        return False
+    if not str(value.get("bundle_identifier", "")):
+        return False
+    try:
+        version_tuple(value.get("bundle_version"))
+    except BuildError:
+        return False
+    return True
+
+
+def _send_failure_message(after_send: bool, action: str) -> str:
+    """Разный текст: до отправки телефон цел, после — уже изменён."""
+    if not after_send:
+        return f"{action}; установка не начата, телефон не изменён"
+    return (
+        f"{action}. Телефон уже изменён, и iPhone показал профиль этой SIM; "
+        "повторную отправку не делайте. Локальная защита от установки более старой "
+        "версии на эту SIM не сохранилась, поэтому не устанавливайте её, пока не "
+        "восстановите состояние: выполните проверку (пункт 4) и сброс (пункт 3) "
+        "или повторите запуск после освобождения места на диске"
+    )
+
+
+def save_binding(state: dict[str, object], status: str, identity: dict[str, object] | None = None,
+                 live_before: dict[str, object] | None = None, reason: str = "",
+                 required: bool = False, attempt: str | None = None,
+                 after_send: bool = False) -> bool:
+    """Publish the binding state of this SIM.
+
+    ``identity`` is the package we sent (declared, then the observed profile
+    once iOS confirms it); ``live_before`` is the profile that was active when
+    the send started, so an unknown outcome protects both versions.
+
+    ``attempt`` links every record of one installation attempt.  A new value is
+    generated for ``pending``/``unbound`` records (so an old verified receipt
+    can never match a later attempt), and ``bound`` inherits the attempt of the
+    record it completes.
+
+    ``required=True`` is for a record the caller cannot continue without: the
+    write is re-read and compared field by field (selector, status, attempt,
+    identity, live_before), because a matching status alone would not prove
+    that the intended attempt and profile were persisted.  ``after_send`` keeps
+    the message truthful: after the phone was changed it must never say that
+    nothing was sent.
+    """
+    digest = selector_digest(state)
+    if attempt is None:
+        if status == BINDING_BOUND:
+            try:
+                attempt = str((load_binding(state) or {}).get("attempt") or "") or _new_attempt()
+            except BindingRecordError:
+                attempt = _new_attempt()  # an unreadable predecessor cannot link
+        else:
+            attempt = _new_attempt()
+    record: dict[str, object] = {"format": 1, "selector_sha256": digest,
+                                 "status": status, "changed_utc": _now(),
+                                 "attempt": attempt}
+    if identity is not None:
+        record["identity"] = _identity(identity)
+    if live_before is not None:
+        record["live_before"] = _identity(live_before)
+    if reason:
+        record["reason"] = reason
+    if not _write_binding_record(state, record):
+        if required:
+            raise BuildError(_send_failure_message(
+                after_send, "не удалось сохранить состояние привязки SIM в папке состояния"))
+        log("binding", status=status, reason=f"{reason} (не сохранено)")
+        return False
+    if required:
+        try:
+            stored = load_binding(state) or {}
+        except BindingRecordError:
+            stored = {}  # the record we just wrote is unreadable: not a success
+        intended = {key: record.get(key)
+                    for key in ("selector_sha256", "status", "attempt", "identity", "live_before")
+                    if record.get(key) is not None}
+        persisted = {key: stored.get(key) for key in intended}
+        if persisted != intended:
+            raise BuildError(_send_failure_message(
+                after_send,
+                "запись состояния привязки SIM не подтвердилась после сохранения"))
+    log("binding", status=status, reason=reason,
+        identity=f"{record.get('identity', {}).get('bundle_identifier', '')} "
+                 f"{record.get('identity', {}).get('bundle_version', '')}".strip())
+    return True
+
+
+def load_verified_evidence(state: dict[str, object]) -> dict[str, object] | None:
+    """Квитанция наблюдения этой SIM или None, если её ещё нет.
+
+    Отсутствие файла — известное состояние: проверка ещё не подтверждала
+    профиль. Существующий, но нечитаемый или неполный файл — другое состояние:
+    в нём записан наблюдённый профиль, который защищает от более старой версии,
+    поэтому он не может молча превратиться в «квитанции нет».
+    """
+    path = evidence_path(state)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise BindingRecordError(_evidence_unreadable_message("не читается")) from None
+    except UnicodeDecodeError:
+        raise BindingRecordError(_evidence_unreadable_message("повреждён")) from None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise BindingRecordError(_evidence_unreadable_message("повреждён")) from None
+    valid = (isinstance(data, dict) and data.get("format") == 1
+             and data.get("selector_sha256") == selector_digest(state)
+             and isinstance(data.get("attempt"), str) and bool(data.get("attempt"))
+             and str(data.get("phase")) == VERIFIED_PHASE
+             and _identity_ok(data.get("observed")))
+    if not valid:
+        raise BindingRecordError(_evidence_unreadable_message("не соответствует этой SIM"))
+    return data
+
+
+def record_verified_evidence(state: dict[str, object], observed: dict[str, object],
+                             attempt: str | None = None) -> str:
+    """Записывает наблюдённый профиль этой SIM ДО публикации bound.
+
+    Возвращает идентификатор попытки, к которой привязана квитанция. Только
+    этот путь создаёт квитанцию: она означает, что iPhone действительно
+    показал профиль после перезагрузки, а не что живой профиль совпал с
+    объявленным. Сбой записи — честная ошибка после отправки: телефон уже
+    изменён, и следующий запуск не сможет опереться на не сохранённое
+    наблюдение.
+    """
+    if not _identity_ok(observed):
+        raise BuildError("наблюдённый профиль SIM не содержит идентификатор и версию")
+    if attempt is None:
+        attempt = str((load_binding(state) or {}).get("attempt") or "")
+    if not attempt:
+        raise BuildError("для наблюдённого профиля SIM нет записи попытки установки")
+    path = evidence_path(state)
+    record = {"format": 1, "selector_sha256": selector_digest(state),
+              "attempt": attempt, "observed": _identity(observed),
+              "phase": VERIFIED_PHASE, "observed_utc": _now()}
+    try:
+        make_private_dir(path.parent)
+        write_receipt(path, record)
+    except OSError:
+        raise BuildError(
+            "не удалось сохранить квитанцию проверки этой SIM. Телефон уже изменён, "
+            "и iPhone показал профиль, но локальная защита от установки более старой "
+            "версии не сохранилась; не устанавливайте её на эту SIM, пока не "
+            "восстановите состояние (проверка пунктом 4 и сброс пунктом 3)"
+        ) from None
+    try:
+        stored = load_verified_evidence(state) or {}
+    except BindingRecordError:
+        stored = {}
+    if stored.get("attempt") != attempt or stored.get("observed") != record["observed"]:
+        raise BuildError(
+            "квитанция проверки этой SIM не подтвердилась после сохранения. Телефон уже "
+            "изменён; не устанавливайте более старую версию на эту SIM, пока не "
+            "восстановите состояние (проверка пунктом 4 и сброс пунктом 3)"
+        )
+    log("binding", status="verified-evidence", reason="install-verified",
+        identity=f"{record['observed']['bundle_identifier']} "
+                 f"{record['observed']['bundle_version']}")
+    return attempt
+
+
+def discard_verified_evidence(state: dict[str, object]) -> None:
+    """Квитанция израсходована: bound сохранён или привязка подтверждённо снята."""
+    with contextlib.suppress(OSError):
+        evidence_path(state).unlink(missing_ok=True)
+
+
+def _verified_threshold(previous: dict[str, object] | None,
+                        state: dict[str, object] | None) -> dict[str, object] | None:
+    """The observation the previous attempt itself recorded, if it still matches.
+
+    A receipt belongs to one attempt, and a new pending record replaces that
+    attempt token.  Carrying the observation forward is therefore a different
+    thing from accepting a stale receipt: the receipt is read here, while the
+    old token is still current, and only its version is copied into the new
+    record's ``live_before``.  Without this a new uncertain attempt would launder
+    the higher threshold the previous attempt had already proven (pending 73 +
+    verified 74 -> new pending 73 -> a lower request would be allowed).
+    """
+    if not previous or state is None:
+        return None
+    attempt = str(previous.get("attempt") or "")
+    if not attempt:
+        return None
+    evidence = load_verified_evidence(state)
+    if evidence is None or str(evidence.get("attempt") or "") != attempt:
+        return None
+    observed = evidence.get("observed")
+    return observed if _identity_ok(observed) else None
+
+
+def _protected_predecessor(previous: dict[str, object] | None,
+                           live: dict[str, object] | None,
+                           state: dict[str, object] | None = None) -> dict[str, object] | None:
+    """The highest package the previous record and the fresh reading justify.
+
+    Only a recorded package counts, never the live profile of an unknown or
+    unbound SIM: that profile is the built-in one, and treating its version as
+    a package would block the very installation the program exists to perform.
+    When the previous record is ``bound``, the live profile is included as well:
+    the SIM is known to carry a package, so an uncertain send must not lower the
+    threshold below what it already protected (recorded 73.0, live 74.0 stays
+    74.0).  A ``pending`` predecessor is carried forward together with the
+    profile its own attempt verified, if that receipt still matches.
+    """
+    if not previous:
+        return None
+    status = str(previous.get("status"))
+    if status not in (BINDING_BOUND, BINDING_PENDING):
+        return None
+    candidates = [row for row in (previous.get("identity"), previous.get("live_before"))
+                  if isinstance(row, dict) and str(row.get("bundle_version", ""))]
+    if status == BINDING_BOUND and isinstance(live, dict) and str(live.get("bundle_version", "")):
+        candidates.append(live)
+    if status == BINDING_PENDING:
+        verified = _verified_threshold(previous, state)
+        if verified is not None:
+            candidates.append(verified)
+    if not candidates:
+        return None
+    ordered = []
+    for row in candidates:
+        try:
+            ordered.append((version_tuple(row.get("bundle_version")), row))
+        except BuildError:
+            continue  # an unreadable candidate must not erase a valid one
+    return max(ordered, key=lambda pair: pair[0])[1] if ordered else candidates[0]
+
+
+def restore_binding(state: dict[str, object], previous: dict[str, object] | None) -> None:
+    """Bring the record back after a send that provably never started."""
+    if previous is None:
+        clear_binding(state)
+        return
+    record = dict(previous)
+    record["changed_utc"] = _now()
+    record["reason"] = "send-not-started"
+    _write_binding_record(state, record)
+
+
+def unresolved_attempt_message(state: dict[str, object], label: object,
+                               binding: dict[str, object]) -> str:
+    """Отказ отправлять новый пакет, пока исход прошлой попытки не решён."""
+    identity = binding.get("identity") if isinstance(binding.get("identity"), dict) else {}
+    sent = (f"{carrier_name(identity)} {identity.get('bundle_version')}".strip()
+            if identity else "пакет")
+    current = carrier_name(state) + " " + str(state.get("bundle_version") or "")
+    return (
+        f"на {slot_label(state.get('slot'))} прошлая установка {sent} не доведена до "
+        "подтверждённого состояния: локальная запись осталась «отправлено, результат "
+        f"неизвестен» (сейчас на SIM: {current.strip()}). Пока нет сохранённого "
+        f"подтверждения — квитанции проверки или записи о привязке, — пакет {label} не "
+        "отправляется: ни тот же самый (повтор RETRY), ни другой. Отправка поверх "
+        "неизвестного результата может удалить привязку. Пункт 4 только читает телефон и "
+        "показывает профили: он ничего не записывает и запрет не снимает. Совпадение "
+        "текущего профиля с отправленным подтверждением не считается. Чтобы продолжить, "
+        "выполните сброс (пункт 3): подтверждённый сброс снимает запрет и записывает SIM "
+        "как свободную. Телефон не изменён"
+    )
+
+
+def unresolved_binding(state: dict[str, object]) -> dict[str, object] | None:
+    """The pending record that still blocks a package send, or None.
+
+    Durable verified evidence is one of the permitted resolutions: it means the
+    actual verification path saw our package on the phone, so the outcome of
+    that attempt is known and only its threshold is carried on.  Everything else
+    that is pending stays unresolved — equality of the live profile with the
+    declared identity proves nothing about origin.
+    """
+    binding = load_binding(state)
+    if binding is None or str(binding.get("status")) != BINDING_PENDING:
+        return None
+    if _verified_threshold(binding, state) is not None:
+        return None
+    return binding
+
+
+def has_unresolved_attempt(state: dict[str, object]) -> bool:
+    """Read-only predicate for callers that need the state without a message."""
+    return unresolved_binding(state) is not None
+
+
+def refuse_unresolved_attempt(state: dict[str, object], label: object) -> None:
+    """Durable unresolved intent blocks every new package send, without exceptions.
+
+    A ``pending`` record is the durable trace of an attempt whose outcome was
+    never proven: the send may have reached the iPhone, and no receipt or
+    ``bound`` record resolves it.  Equality of the live profile with the
+    declared identity is not proof of origin, so it cannot clear this state,
+    and the RETRY confirmation (the same payload) must not either.  Only the
+    permitted resolutions clear it: durable verified evidence, a verified
+    ``bound`` record, a provable no-send restoration of the predecessor, or a
+    confirmed RESET that records ``unbound``.  An unreadable record or receipt
+    stays fail-closed through ``BindingRecordError``.
+    """
+    binding = unresolved_binding(state)
+    if binding is None:
+        return
+    raise BuildError(unresolved_attempt_message(state, label, binding))
+
+
+def binding_verdict(state: dict[str, object]) -> tuple[str, dict[str, object]]:
+    """What the recorded binding state says about a lower version.
+
+    Answers, never a guess:
+      ("allow", {}) — the iPhone log confirmed the deletion of this SIM's
+        package; nothing was sent afterwards, so the SIM runs its own profile;
+      ("unknown", {}) — no record for this SIM: the caller keeps the rule of
+        6.5.1 unchanged;
+      ("guard", info) — a package of ours may be active (``pending``: a send
+        started and its outcome is unknown) or is known to be installed.  The
+        guard protects the HIGHEST version it can justify: the sent package,
+        the profile that was live before the send and the live profile now.
+        Metadata that no longer matches is not proof of removal — only a
+        confirmed reset is.
+
+    An existing but unreadable record raises ``BindingRecordError``: the caller
+    must refuse rather than fall back to the permissive legacy rule.
+    """
+    binding = load_binding(state)
+    if binding is None:
+        return "unknown", {}
+    status = str(binding.get("status"))
+    if status == BINDING_UNBOUND:
+        return "allow", {}
+    sent = binding.get("identity") if isinstance(binding.get("identity"), dict) else None
+    live_before = binding.get("live_before") if isinstance(binding.get("live_before"), dict) else None
+    live = {"bundle_identifier": str(state.get("bundle_identifier", "")),
+            "bundle_version": str(state.get("bundle_version", ""))}
+    known: list[dict[str, object]] = [row for row in (sent, live_before) if isinstance(row, dict)]
+    if status == BINDING_PENDING:
+        # Публикация bound могла не сохраниться, хотя iPhone уже показал
+        # профиль. Квитанция этой же попытки — единственное доказательство
+        # такого наблюдения, поэтому её порог участвует в проверке. Никакого
+        # вывода о происхождении профиля из равенства здесь нет: квитанцию
+        # пишет только проверка после перезагрузки.
+        evidence = load_verified_evidence(state)
+        attempt = str(binding.get("attempt") or "")
+        if evidence is not None and attempt and str(evidence.get("attempt") or "") == attempt:
+            observed = evidence.get("observed")
+            if _identity_ok(observed):
+                known.append(observed)
+    if status == BINDING_BOUND:
+        # A confirmed package plus a live profile that no longer matches it:
+        # the difference may be drift or another package, so the higher of the
+        # two is protected.  For "pending" the live profile is not added: the
+        # only versions we know to be packages are the recorded ones, and an
+        # unconfirmed send must not turn the built-in profile into a package.
+        known.append(live)
+    versions = [str(row["bundle_version"]) for row in known if str(row.get("bundle_version", ""))]
+    matches_live = bool(sent) and str(sent.get("bundle_identifier")) == live["bundle_identifier"] \
+        and str(sent.get("bundle_version")) == live["bundle_version"]
+    return "guard", {"status": status, "identity": sent, "live": live,
+                     "versions": versions, "matches_live": matches_live}
+
+
 def refuse_downgrade_over_own_package(state: dict[str, object], identifier: object,
                                       version: object, label: object) -> None:
-    """iOS keeps one user carrier bundle per SIM.  If one of OUR packages is active
+    """iOS keeps one user carrier bundle per SIM.  If a user package is active
     and a LOWER version arrives for the same SIM, CommCenter deletes the new
     package and falls back to the built-in profile (iOS log on iPhone 15 Pro /
     27.0.1: "Versions in the plist files (73.0, 68.0) ... kNoChange" followed by
-    "Deleting Bundle").  Refuse before sending and explain the working order."""
-    original = load_baseline(state)
-    current_id = str(state.get("bundle_identifier", ""))
-    if original is None or current_id == str(original.get("bundle_identifier")):
-        return  # the SIM's own (built-in) carrier is active: any version is accepted
-    try:
-        lower = version_tuple(version) < version_tuple(state.get("bundle_version"))
-    except BuildError:
+    "Deleting Bundle").  Refuse before sending and explain the working order.
+
+    The binding record is authoritative when it exists.  Without it the rule of
+    6.5.1 is kept unchanged: a live profile whose name differs from the saved
+    original is treated as somebody's package (safe side).  A confirmed return
+    (menu item 3) records "unbound", so a return no longer blocks a lower
+    version, and the immutable original profile is never rewritten here.
+    """
+    verdict, info = binding_verdict(state)
+    if verdict == "allow":
         return
-    if lower:
+    if verdict == "unknown":
+        original = load_baseline(state)
+        if original is None:
+            return  # 6.5.1 behaviour: nothing is known about this SIM
+        if str(state.get("bundle_identifier", "")) == str(original.get("bundle_identifier")):
+            return  # the SIM's own (built-in) carrier is active: any version is accepted
+        try:
+            lower = version_tuple(version) < version_tuple(state.get("bundle_version"))
+        except BuildError:
+            return
+        if not lower:
+            return
         slot = slot_label(state.get("slot"))
         raise BuildError(
             f"на {slot} сейчас активен ранее установленный пакет {carrier_name(state)} "
@@ -646,6 +1273,67 @@ def refuse_downgrade_over_own_package(state: dict[str, object], identifier: obje
             "Надёжный порядок: сначала верните исходный профиль (пункт 3), затем "
             f"установите {label}. Телефон не изменён"
         )
+    protected = []
+    for value in info.get("versions") or []:
+        try:
+            protected.append(version_tuple(value))
+        except BuildError:
+            continue  # one unreadable candidate must not erase a valid one
+    try:
+        wanted = version_tuple(version)
+    except BuildError:
+        raise BuildError(
+            f"версия {label} не читается, поэтому сравнить её с уже установленным "
+            "пакетом нельзя; установка не начата, телефон не изменён"
+        ) from None
+    if not protected:
+        raise BuildError(_unverifiable_binding_message(state, label))
+    if wanted < max(protected):
+        raise BuildError(_downgrade_message(state, info, label))
+
+
+def _unverifiable_binding_message(state: dict[str, object], label: object) -> str:
+    """The ledger knows a package exists, but no version of it can be read."""
+    return (
+        f"на {slot_label(state.get('slot'))} есть запись об отправленном ранее пакете, но её "
+        f"версию прочитать не удалось. Проверить, примет ли iOS {label} поверх этого пакета, "
+        f"нельзя. Порядок: сначала выполните сброс (пункт 3), затем установите {label}. "
+        "Телефон не изменён"
+    )
+
+
+def _downgrade_message(state: dict[str, object], info: dict[str, object], label: object) -> str:
+    """Explain a refusal that comes from the binding record, without guessing."""
+    slot = slot_label(state.get("slot"))
+    live = info.get("live") if isinstance(info.get("live"), dict) else {}
+    identity = info.get("identity") if isinstance(info.get("identity"), dict) else {}
+    live_name, live_version = carrier_name(state), str(live.get("bundle_version", ""))
+    if info.get("matches_live"):
+        original = load_baseline(state) or {}
+        if identity and str(identity.get("bundle_identifier")) == str(original.get("bundle_identifier")) \
+                and original:
+            return (
+                f"на {slot} сейчас активен отправленный ранее пакет исходного профиля "
+                f"{live_name} {live_version}, а {label} — более старая версия. iOS может не "
+                "принять такую версию поверх пакета. Надёжный порядок: сначала выполните сброс "
+                f"(пункт 3) — он удаляет пакет, — затем установите {label}. Телефон не изменён"
+            )
+        return (
+            f"на {slot} сейчас активен ранее установленный пакет {live_name} "
+            f"{live_version}, а {label} — более старая версия. Поверх нашего "
+            "пакета iOS может такую версию не принять: удалить её и включить встроенный "
+            "профиль (так было на iPhone 15 Pro с Telia_dk 68.0 поверх Vodafone_ro 73.0). "
+            "Надёжный порядок: сначала верните исходный профиль (пункт 3), затем "
+            f"установите {label}. Телефон не изменён"
+        )
+    recorded_name = str(identity.get("bundle_identifier", "")).removeprefix("com.apple.")
+    return (
+        f"на {slot} записан отправленный ранее пакет {recorded_name} "
+        f"{identity.get('bundle_version', '')}, а сейчас определяется {live_name} "
+        f"{live_version}. Привязка пакета к SIM не подтверждена, поэтому более старая версия "
+        f"{label} не отправляется. Порядок: сначала выполните сброс (пункт 3), затем "
+        f"установите {label}. Телефон не изменён"
+    )
 
 
 def require_model(overview: dict[str, object]) -> None:
@@ -998,6 +1686,18 @@ def cached_rollback_package(
         entry = package_entry_for(manifest, "forward")
         if (str(entry.get("bundle_identifier")) != str(rollback.get("bundle_identifier"))
                 or str(entry.get("bundle_version")) != str(rollback.get("bundle_version"))):
+            return None
+        # The baseline is the authority: the cached package must BE the saved
+        # original carrier, not merely match its own attachment metadata.  The
+        # version may be newer (the catalog offers a later build of the same
+        # carrier), never older: iOS refuses a lower version of the same
+        # carrier over a user package.
+        if str(rollback.get("bundle_identifier")) != str(original.get("bundle_identifier")):
+            return None
+        original_key = _version_key(original.get("bundle_version"))
+        if not original_key:  # версию исходного профиля сравнить нельзя
+            return None
+        if _version_key(rollback.get("bundle_version")) < original_key:
             return None
     except (BuildError, OSError, ValueError):
         return None
@@ -1739,9 +2439,10 @@ def confirm_retry(previous: dict[str, object], items: list[dict[str, object]]) -
     for item in items:
         print(f"    {slot_label(item['state'].get('slot'))}: {_short_profile(item['state'])}"
               f" (нужен {item['profile']['label']})")
-    print("Если после той попытки iPhone уже перезагружался, а нужный профиль так и не")
-    print("стал активным, пакет можно отправить ещё раз. Если iPhone не перезагружался —")
-    print("ответьте Q, перезагрузите его один раз и проверьте профили пунктом 4.")
+    print("RETRY разрешает повтор только тогда, когда запись этой попытки уже разрешена.")
+    print("Сама перезагрузка и совпадение текущего профиля с отправленным запрет не снимают:")
+    print("ответьте Q, проверьте профили пунктом 4, при необходимости выполните сброс")
+    print("пунктом 3 — он снимает запрет и записывает SIM как свободную.")
     answer = input("Для повторной отправки введите RETRY (или Q): ").strip()
     log("retry_prompt", phase=phase, accepted=answer == "RETRY")
     return answer == "RETRY"
@@ -1783,6 +2484,9 @@ async def execute_plan(
             else:
                 print(f"{slot_label(state.get('slot'))}: {profile['label']} уже активен; установка не нужна.")
             continue
+        # An unresolved attempt blocks any new send, including the menu item 7
+        # restore path: a revert entry point must not route around it.
+        refuse_unresolved_attempt(state, profile.get("label"))
         if remember_original:
             refuse_downgrade_over_own_package(state, entry.get("bundle_identifier"),
                                               entry.get("bundle_version"), profile.get("label"))
@@ -1791,6 +2495,40 @@ async def execute_plan(
     if not items:
         print("Все выбранные профили уже активны; телефон не изменён.")
         return 0
+
+    # Every entry that can write a package refuses while a previous attempt is
+    # unresolved.  build_plan checks this too; execute_plan is repeated here
+    # because the plan-level path (menu item 7, tools) reaches it directly and
+    # a revert package must not become a route around the gate.
+    for item in items:
+        refuse_unresolved_attempt(item["state"], item["profile"].get("label"))
+
+    # The binding is invalidated BEFORE the first byte reaches the phone: from
+    # here on the SIM may be bound to our package even if the send result is
+    # lost, so a later lower version must not be allowed on a guess.  This
+    # record is required: if it cannot be persisted, nothing is sent at all.
+    previous_bindings: dict[str, dict[str, object] | None] = {}
+    published: list[dict[str, object]] = []
+    try:
+        for item in items:
+            digest = str(item["manifest"]["selector_sha256"])
+            previous = load_binding(item["state"])
+            previous_bindings[digest] = previous
+            save_binding(item["state"], BINDING_PENDING,
+                         identity={"bundle_identifier": item["entry"]["bundle_identifier"],
+                                   "bundle_version": item["entry"]["bundle_version"]},
+                         live_before=_protected_predecessor(previous, item["state"],
+                                                            item["state"]),
+                         reason=operation, required=True)
+            published.append(item)
+    except BuildError:
+        for item in published:
+            restore_binding(item["state"], previous_bindings.get(str(item["manifest"]["selector_sha256"])))
+        raise
+
+    def restore_not_started(rest: dict[str, object]) -> None:
+        """A package that provably did not reach the phone keeps no record."""
+        restore_binding(rest["state"], previous_bindings.get(str(rest["manifest"]["selector_sha256"])))
 
     if remember_original:
         for item in items:
@@ -1804,6 +2542,8 @@ async def execute_plan(
         # v5.5 refused here forever, with no way to clear the marker from the
         # menu.  Now the user sees the previous attempt and decides.
         if not confirm_retry(latest_receipt(batch_key), items):
+            for item in items:
+                restore_not_started(item)
             print("Отменено; телефон не изменён.")
             return 0
         marker.unlink(missing_ok=True)
@@ -1843,6 +2583,23 @@ async def execute_plan(
         receipt.update(extra)
         write_receipt(receipt_path, receipt)
 
+    def _save_safely(phase: str, **extra: object) -> None:
+        """Receipt write that must not abort work already done on the phone.
+
+        A full disk, a read-only file or a broken lock must not skip the
+        restart and the verification that follow a real send, and must not
+        replace an honest result with a traceback.  The durable pre-send
+        attempt record is written elsewhere and is not weakened here.
+        """
+        try:
+            save(phase, **extra)
+        except (OSError, BuildError):
+            log("receipt", result="not-saved", phase=phase)
+
+    def _save_after_send(phase: str, **extra: object) -> None:
+        """Same, with the completion stamp for a final phase."""
+        _save_safely(phase, finished_utc=_now(), **extra)
+
     try:
         for index, item in enumerate(items):
             label = slot_label(item["state"].get("slot"))
@@ -1852,6 +2609,7 @@ async def execute_plan(
                     reason = "соединение с iPhone не восстановилось после предыдущей SIM"
                     for rest in items[index:]:
                         not_sent.append((rest, reason))
+                        restore_not_started(rest)
                     print(f"{label}: пакет не отправлен — {reason}.")
                     break
             print(f"Установка: {label} → {item['profile']['label']}...")
@@ -1868,9 +2626,13 @@ async def execute_plan(
                 # line and the outcome is proven later from the SIM state.
                 print(f"{label}: передача пакета завершена, iPhone ответил «Complete».")
             except InstallRejectedError as exc:
-                rejected.append((item, str(exc)))
+                rejected.append((item, scrub(exc)))
+                # installd refused before CommCenter: nothing of this package
+                # reached the phone, so its pre-send record is rolled back even
+                # when another SIM of the same plan was already sent.
+                restore_not_started(item)
                 log("send", slot=item["state"].get("slot"), result="rejected", reason=str(exc))
-                print(f"{label}: {exc}")
+                print(f"{label}: {scrub(exc)}")
             except (InstallResultUnknownError, ConnectionTerminatedError) as exc:
                 # installation_proxy may close its socket while CommCenter is
                 # applying an already-transferred IPCC.  The result is
@@ -1885,30 +2647,35 @@ async def execute_plan(
                 reason = explain_error(exc)
                 for rest in items[index:]:
                     not_sent.append((rest, reason))
+                    # Nothing of this package reached the phone: restore the
+                    # previous binding state instead of leaving it "pending".
+                    restore_not_started(rest)
                 log("send", slot=item["state"].get("slot"), result="not_sent", reason=str(exc))
                 print(f"{label}: пакет не отправлен — {reason}")
                 break
-            save("partially_installed" if len(sent) < len(items) else "installed")
+            _save_safely("partially_installed" if len(sent) < len(items) else "installed")
     except BaseException as exc:
-        save("send_failed" if not sent else "partially_installed", finished_utc=_now(),
-             error=scrub(f"{type(exc).__name__}: {exc}"))
+        _save_safely("send_failed" if not sent else "partially_installed", finished_utc=_now(),
+                     error=scrub(f"{type(exc).__name__}: {exc}"))
         raise
 
     if not sent:
         # Nothing reached CommCenter: a later attempt is safe without RETRY.
-        save("rejected" if rejected and not not_sent else "not_sent_connection_failed",
-             finished_utc=_now())
+        _save_safely("rejected" if rejected and not not_sent else "not_sent_connection_failed",
+                     finished_utc=_now())
         marker.unlink(missing_ok=True)
+        for item, _reason in rejected + not_sent:
+            restore_not_started(item)
         print("\nНичего не установлено; перезагрузка не нужна.")
         for item, reason in rejected + not_sent:
             print(f"  {slot_label(item['state'].get('slot'))}: {reason}")
         return 2
 
-    save("sent_unconfirmed" if uncertain else "installed")
+    _save_safely("sent_unconfirmed" if uncertain else "installed")
     if uncertain:
         print("Жду восстановления USB-службы перед единственной перезагрузкой...")
         if not await wait_for_selected_lines(sent, timeout=AFTER_SEND_TIMEOUT):
-            save("awaiting_manual_restart", finished_utc=_now())
+            _save_after_send("awaiting_manual_restart")
             print("USB-служба пока недоступна. Перезагрузите iPhone вручную один раз, разблокируйте его")
             print("и выберите пункт 4 для проверки. Установку повторять не нужно.")
             return 3
@@ -1919,7 +2686,7 @@ async def execute_plan(
         # Diagnostics connection normally disappears as the restart begins.
         print("Команда перезагрузки принята; соединение с iPhone закрылось.")
     except (PreTransferConnectionError, RestartRefusedError) as exc:
-        save("awaiting_manual_restart", finished_utc=_now(), error=scrub(str(exc)))
+        _save_after_send("awaiting_manual_restart", error=scrub(str(exc)))
         log("restart", result="not_done", reason=str(exc))
         if isinstance(exc, RestartRefusedError):
             print("iPhone не принял команду перезагрузки.")
@@ -1928,7 +2695,7 @@ async def execute_plan(
         print("Перезагрузите его вручную один раз, разблокируйте и выберите пункт 4.")
         print("Пакеты повторно отправлять не нужно.")
         return 3
-    save("restart_requested")
+    _save_safely("restart_requested")
     rebooted = await wait_for_reboot(_expected_serials(sent))
     log("restart", result="observed" if rebooted else "not_observed")
     if rebooted:
@@ -1941,7 +2708,7 @@ async def execute_plan(
     log("verify", verified=len(verified), expected=len(sent),
         seen=[_short_profile(line) for line in last_seen.values()])
     if not rebooted:
-        save("restart_not_observed", finished_utc=_now())
+        _save_after_send("restart_not_observed")
         print("ВНИМАНИЕ: перезагрузка не обнаружена, поэтому результат не окончательный.")
         for item in sent:
             seen = last_seen.get(str(item["manifest"]["selector_sha256"]))
@@ -1950,26 +2717,75 @@ async def execute_plan(
         print("Перезагрузите iPhone вручную один раз, разблокируйте и проверьте пунктом 4.")
         print("Пакеты повторно отправлять не нужно.")
         return 3
+    binding_problems: list[str] = []
     if verified:
         print("После перезагрузки подтверждены:")
         for state in verified.values():
             print(f"  {slot_label(state.get('slot'))}: {_short_profile(state)}")
+        # The identity iOS actually reports after the restart is the only
+        # observation behind these records, never the declared one.  Every
+        # verified SIM first gets its durable receipt: stopping at the first
+        # failure would lose the observation of the second SIM.
+        receipt_failed: dict[str, bool] = {}
+        for item in sent:
+            digest = str(item["manifest"]["selector_sha256"])
+            state = verified.get(digest)
+            if state is None:
+                continue
+            try:
+                record_verified_evidence(state, state)
+            except BuildError:
+                receipt_failed[digest] = True
+        for item in sent:
+            digest = str(item["manifest"]["selector_sha256"])
+            state = verified.get(digest)
+            if state is None:
+                continue
+            try:
+                save_binding(state, BINDING_BOUND, identity=state, reason="install-verified",
+                             required=True, after_send=True)
+            except BuildError as exc:
+                # One SIM may fail while another is stored: keep going, the
+                # receipt of this SIM stays for the next read.
+                binding_problems.append(f"  {slot_label(state.get('slot'))}: {exc}")
+                continue
+            discard_verified_evidence(state)
+            if receipt_failed.get(digest):
+                # The record that protects the SIM is durable, so the outcome is
+                # reported accurately instead of claiming the protection is lost.
+                binding_problems.append(
+                    f"  {slot_label(state.get('slot'))}: квитанция проверки не сохранилась, "
+                    "но запись привязки сохранена — защита от более старой версии действует; "
+                    "освободите место на диске")
+    if binding_problems:
+        # The phone is already changed: these warnings must not depend on any
+        # further write succeeding, or a full disk would hide the outcome.
+        print("ВНИМАНИЕ: профиль установлен и подтверждён, но локальное состояние сохранено не полностью.")
+        for line in binding_problems:
+            print(line)
+        print("Пакеты повторно отправлять не нужно. Не устанавливайте на эти SIM более")
+        print("старую версию, пока не восстановите состояние (проверка пунктом 4 и сброс пунктом 3).")
+        _save_after_send("verified_binding_not_saved")
     if missing:
-        save("unconfirmed_after_restart" if not verified else "partially_verified", finished_utc=_now())
+        _save_after_send("unconfirmed_after_restart" if not verified else "partially_verified")
         print("НЕ ПОДТВЕРЖДЕНО (повторной отправки не было):")
         for item in missing:
             seen = last_seen.get(str(item["manifest"]["selector_sha256"]))
             print(f"  {slot_label(item['state'].get('slot'))}: нужен {item['profile']['label']}, "
                   f"сейчас {_short_profile(seen) if seen else 'iPhone не ответил'}")
         print("Если iPhone был заблокирован, разблокируйте его и проверьте пунктом 4.")
-        print("Если iOS оставила прежний профиль, повторный запуск этого же плана")
-        print("предложит отправить пакет ещё раз (подтверждение RETRY).")
+        print("Если iOS оставила прежний профиль, повтор возможен только после того, как")
+        print("запись этой попытки разрешена: проверка пунктом 4, при необходимости сброс")
+        print("пунктом 3. Сама перезагрузка и совпадение профиля запрет не снимают.")
     else:
-        save("verified" if not (rejected or not_sent) else "partially_verified", finished_utc=_now())
-        marker.unlink(missing_ok=True)
+        if not binding_problems:
+            _save_after_send("verified" if not (rejected or not_sent) else "partially_verified")
+            marker.unlink(missing_ok=True)
+        else:
+            _save_after_send("verified_binding_not_saved")
     for item, reason in rejected + not_sent:
         print(f"  {slot_label(item['state'].get('slot'))}: не установлено — {reason}")
-    if not missing and not rejected and not not_sent:
+    if not missing and not rejected and not not_sent and not binding_problems:
         print("Готово.")
         return 0
     return 3
@@ -2042,6 +2858,7 @@ def build_plan(
         if already_active(line, profile):
             continue
         require_suitable(profile, line)
+        refuse_unresolved_attempt(line, profile.get("label"))
         refuse_downgrade_over_own_package(line, profile.get("identifier"), profile.get("version"),
                                           profile.get("label"))
         audit_entry(profile)
@@ -2188,6 +3005,7 @@ def restore_interactive(catalog: dict[str, object]) -> int:
             )
         if already_active(line, profile, restore=True):
             continue
+        refuse_unresolved_attempt(line, profile.get("label"))
         if not exact:
             print(
                 f"{slot_label(line.get('slot'))}: точной версии "
@@ -2336,6 +3154,20 @@ def _selector_mentioned(message: str, selector: str) -> bool:
         start = index + 1
 
 
+def reset_confirmed(evidence: dict[str, object], digest_done: bool, line: object,
+                    rebooted: bool) -> bool:
+    """True only when the whole return is confirmed.
+
+    The record may become authoritative only when iOS deleted THIS SIM's package,
+    the reboot was observed, the final state is the built-in profile, and no
+    generic CommCenter answer contradicts the result.  A contradictory
+    ``kInstallResult: true`` blocks confirmation even when its own time cannot be
+    compared with the send: an unresolved contradiction must fail closed.
+    """
+    return (evidence.get("removed") is True and digest_done and line is not None and rebooted
+            and evidence.get("generic_result") is not True)
+
+
 def _advance_baseline(evidence: dict[str, object]) -> None:
     """Move the device-clock baseline to the newest record seen so far.
 
@@ -2351,47 +3183,62 @@ def _advance_baseline(evidence: dict[str, object]) -> None:
         evidence["baseline_ts"] = newest
 
 
-def _predates_send(evidence: dict[str, object], event_time: object) -> bool:
-    """True when the device generated the event before our send.
+def _proves_fresh(evidence: dict[str, object], event_time: object) -> bool:
+    """True only when the device time is newer than the observed baseline.
 
-    `send_started` marks when the program *sent*, but a stream can deliver an
-    older buffered record afterwards. The device timestamp of the last record
-    seen before sending is a device-clock baseline, so no host/device clock
-    skew is involved and receipt time is never confused with event time.
+    The baseline is the newest device timestamp already received before the
+    packet was sent, so no host/device clock skew is involved and receipt time
+    is never confused with event time.  An event at or before that baseline was
+    already in the stream: it cannot be a reaction to our packet.  The
+    comparison proves "newer than everything seen before sending", not an
+    actual post-send generation time.
+
+    Missing, unparsable or incomparable (naive vs aware) time proves nothing and
+    is therefore NOT accepted: an unconfirmed deletion must not authorize a
+    lower version later.  The limit stays: a record generated before the send
+    but delivered after the boundary is indistinguishable from a new one.
     """
     baseline = evidence.get("baseline_ts")
-    if baseline is None or not isinstance(event_time, datetime):
+    if not isinstance(baseline, datetime) or not isinstance(event_time, datetime):
         return False
-    if not isinstance(baseline, datetime):
+    try:
+        return event_time > baseline
+    except TypeError:  # naive and aware timestamps cannot be compared
         return False
-    return event_time < baseline
 
 
 def _note_reset_message(message: str, selector: str, evidence: dict[str, object],
                         *, after_send: bool = True, event_time: object = None) -> None:
-    """Collect only events that can belong to this request.
+    """Collect only events this request can be responsible for.
 
-    The path scopes an event to this SIM; once the stream is open, only lines
-    generated after our own send are accepted, so a deletion performed by
-    another tool before or during the wait cannot be mistaken for ours.
+    The path scopes a deletion to this SIM, and its device time must be newer
+    than everything received before the packet was sent.  That excludes records
+    the stream had already delivered, but NOT a deletion generated just before
+    the send and delivered afterwards: it carries no operation identifier, so
+    the two cases cannot be told apart and the confirmation keeps that residual risk.
+
+    A generic ``kInstallResult`` is handled separately and BEFORE the time rule:
+    it never confirms anything, but a positive one must not be lost just because
+    its time cannot be compared.  Dropping it would let a contradictory result
+    disappear and a deletion of unknown provenance confirm the reset.
     """
     if "Install bundle:" in message and _selector_mentioned(message, selector):
         evidence["install_seen"] = True
     if not after_send:
         return
-    if _predates_send(evidence, event_time):
+    # Generic results have no operation identifier: they are recorded apart so a
+    # warning can be raised, never as this request's confirmation.
+    if '"kInstallResult"' in message:
+        accepted = '"kInstallResult": true' in message
+        evidence["generic_result"] = bool(evidence.get("generic_result")) or accepted
+    if not _proves_fresh(evidence, event_time):
+        evidence["unproven_time"] = True
         return
     if "Deleting Bundle" in message and _selector_mentioned(
             message, f"Carrier Bundles/iPhone/{selector}"):
         evidence["removed"] = True
     if "Verification is failing" in message and _selector_mentioned(message, selector):
         evidence["kept_invalid"] = True
-    # Generic result messages have no established operation identifier.
-    # Do not attribute them to this request, even if they occur nearby.
-    # They are recorded apart so a warning can be raised, never a confirmation.
-    if '"kInstallResult"' in message:
-        accepted = '"kInstallResult": true' in message
-        evidence["generic_result"] = bool(evidence.get("generic_result")) or accepted
 
 
 async def watch_reset_answer(serial: str | None, selector: str, started: asyncio.Event,
@@ -2560,8 +3407,8 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
             sent.append(item)
         except InstallRejectedError as exc:
             # installd refused before CommCenter: nothing was changed.
-            not_sent.append((item, str(exc)))
-            print(f"{label}: {exc}")
+            not_sent.append((item, scrub(exc)))
+            print(f"{label}: {scrub(exc)}")
         except (InstallResultUnknownError, ConnectionTerminatedError):
             sent.append(item)  # harmless to repeat, but never resent blindly here
             print("Соединение службы закрылось после отправки. Повторной отправки не будет.")
@@ -2628,6 +3475,8 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
         # CommCenter's generic kInstallResult has no operation identifier and is
         # kept separately: it may raise a warning, never confirm anything.
         removed = evidence.get("removed") is True
+        unproven = bool(evidence.get("unproven_time"))
+        confirmed = reset_confirmed(evidence, item["digest"] in done, line, rebooted)
         if evidence.get("generic_result") is True:
             problems += 1
             print(f"  {label}: сейчас {now}. iOS приняла пакет сброса, привязка может остаться.")
@@ -2648,6 +3497,9 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
             else:
                 problems += 1
                 print(f"  {label}: сейчас {now}. Журнал iPhone не подтвердил удаление привязки.")
+                if unproven:
+                    print("    У записи журнала не было времени новее отправки: "
+                          "подтверждением она не считается.")
         elif removed:
             # Only the selector-scoped deletion line is evidence: it is reported
             # as such, and the profile check proves identifier and version only,
@@ -2656,6 +3508,19 @@ async def execute_reset(items: list[dict[str, object]]) -> int:
         else:
             problems += 1
             print(f"  {label}: сейчас {now}. Удаление привязки не подтверждено журналом iPhone.")
+            if unproven:
+                print("    У записи журнала не было времени новее отправки: "
+                      "подтверждением она не считается.")
+        if confirmed:
+            # Confirmed return: iOS deleted the package bound to this SIM, so a
+            # lower version must no longer be refused.  The immutable rollback
+            # record (baseline) stays untouched: menu item 7 still needs it.
+            if save_binding(line, BINDING_UNBOUND, reason="reset-confirmed"):
+                discard_verified_evidence(line)
+            else:
+                problems += 1
+                print(f"  {label}: не удалось сохранить подтверждённый сброс привязки; "
+                      "следующая установка может быть заблокирована — повторите пункт 3.")
     for item, reason in not_sent:
         problems += 1
         print(f"  {slot_label(item['state'].get('slot'))}: не отправлено — {reason}")
@@ -2719,7 +3584,10 @@ def reset_interactive(catalog: dict[str, object]) -> int:
     print("\nКак это работает: на SIM отправляется пакет её оператора с пустым списком SIM.")
     print("iOS удаляет пакет, ранее привязанный к этой SIM, а сам новый пакет не принимает.")
     print("Подтверждением служит только запись журнала iPhone об удалении этой привязки:")
-    print("она называет пакет именно этой SIM и появляется после отправки. После перезагрузки")
+    print("она называет пакет именно этой SIM, а её время на телефоне новее всего, что было")
+    print("получено до отправки. Запись без сравнимого времени подтверждением не считается.")
+    print("Остаточный риск: запись, созданная до отправки, но доставленная после неё, от новой")
+    print("неотличима по журналу. После перезагрузки")
     print("программа проверяет читаемые имя и версию профиля; отсутствие других привязок")
     print("и встроенное происхождение профиля этим не доказываются — по имени и версии")
     print("встроенный профиль и пакет, привязанный к SIM, неразличимы. Другая SIM не затрагивается.")
@@ -2729,9 +3597,17 @@ def reset_interactive(catalog: dict[str, object]) -> int:
     return asyncio.run(execute_reset(items))
 
 
+install_interactive = serialized_device_operation(install_interactive)
+restore_interactive = serialized_device_operation(restore_interactive)
+reset_interactive = serialized_device_operation(reset_interactive)
+
+
 def run_menu() -> int:
     catalog = load_catalog()
     log("start", platform=f"{platform.system()} {platform.machine()}", python=platform.python_version())
+    # The user must see the real folder: it differs between a writable program
+    # folder, the fallback in the system data folder, and a complete failure.
+    print(f"\nЖурнал программы: {log_location()}")
     last_result = 0
     while True:
         print(f"\nCarrierSelector v.{APP_VERSION}")

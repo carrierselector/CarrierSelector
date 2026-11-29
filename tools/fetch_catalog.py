@@ -58,31 +58,56 @@ def download(url: str, destination: Path) -> str:
     return digest.hexdigest()
 
 
+def catalog_entries(zipped: zipfile.ZipFile) -> dict[PurePosixPath, zipfile.ZipInfo]:
+    """Validate every archive member once, before anything is extracted.
+
+    The download path and the recovery path must apply the same rules, otherwise
+    an archive that recovery rejects (a duplicate member, a link, a second
+    version of catalog.json) would still be extracted by a fresh fetch.  Rules:
+    the path stays inside ``embedded_catalog``, no absolute paths or ``..``, no
+    symbolic links, no duplicate member names, and ``catalog.json`` exists.
+    """
+    entries: dict[PurePosixPath, zipfile.ZipInfo] = {}
+    seen: set[str] = set()
+    for info in zipped.infolist():
+        path = PurePosixPath(info.filename)
+        if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "embedded_catalog":
+            raise SystemExit(f"unexpected entry in the catalog archive: {info.filename}")
+        canonical = "/".join(path.parts) + ("/" if info.is_dir() else "")
+        if info.filename != canonical:
+            # "./x" and "a//x" extract to the same destination as "x": two
+            # spellings could overwrite each other while a raw-name duplicate
+            # check still sees distinct entries.
+            raise SystemExit(f"non-canonical entry name in the catalog archive: {info.filename}")
+        if info.filename in seen:
+            raise SystemExit(f"duplicate entry in the catalog archive: {info.filename}")
+        seen.add(info.filename)
+        if (info.external_attr >> 16) & 0o170000 == 0o120000:
+            raise SystemExit(f"symbolic link in the catalog archive: {info.filename}")
+        if info.is_dir():
+            continue
+        relative = PurePosixPath(*path.parts[1:])
+        if not relative.parts:
+            raise SystemExit(f"unexpected entry in the catalog archive: {info.filename}")
+        entries[relative] = info
+    if PurePosixPath("catalog.json") not in entries:
+        raise SystemExit("catalog archive has no catalog.json")
+    return entries
+
+
 def safe_extract(archive: Path, root: Path) -> None:
     with zipfile.ZipFile(archive) as zipped:
-        for info in zipped.infolist():
-            path = PurePosixPath(info.filename)
-            if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "embedded_catalog":
-                raise SystemExit(f"unexpected entry in the catalog archive: {info.filename}")
+        catalog_entries(zipped)  # validation happens before any byte is written
         zipped.extractall(root)
 
 
 def matches_archive(target: Path, archive: Path) -> bool:
     """Compare every extracted file with the already hash-verified archive."""
-    expected = {}
     with zipfile.ZipFile(archive) as zipped:
-        for info in zipped.infolist():
-            path = PurePosixPath(info.filename)
-            if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "embedded_catalog":
-                raise ValueError("invalid catalog archive path")
-            if info.is_dir():
-                continue
-            relative = PurePosixPath(*path.parts[1:])
-            if not relative.parts or relative in expected or (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ValueError("invalid catalog archive entry")
-            expected[relative] = info
-        if PurePosixPath("catalog.json") not in expected:
-            raise ValueError("catalog archive has no catalog.json")
+        try:
+            expected = catalog_entries(zipped)
+        except SystemExit as exc:
+            raise ValueError(str(exc)) from None
         actual = set()
         for path in target.rglob("*"):
             if path.is_symlink():
