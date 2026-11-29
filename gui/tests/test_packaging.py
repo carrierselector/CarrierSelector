@@ -634,6 +634,15 @@ class ThirdPartyNoticeTests(unittest.TestCase):
                 self.notices.inventory_rows({"ghostmod"})
         self.assertIn("ghostdist", str(caught.exception))
 
+    def test_dedupe_ignores_read_only_mode_on_windows(self):
+        """На Windows режим — это атрибут «только чтение», права задают ACL."""
+        dedupe = load("cs_dedupe", PACKAGING / "dedupe.py")
+        first = SimpleNamespace(st_mode=0o100644)
+        second = SimpleNamespace(st_mode=0o100444)
+        self.assertFalse(dedupe._same_access(first, second))
+        with mock.patch.object(dedupe.os, "name", "nt"):
+            self.assertTrue(dedupe._same_access(first, second))
+
     def test_strict_check_does_not_need_local_metadata(self):
         """Проверка опирается на инвентарь, а не на установленные пакеты."""
         bundle = self.bundle()

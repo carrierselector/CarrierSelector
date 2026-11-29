@@ -44,6 +44,19 @@ def _link_over(keeper: str, path: str) -> None:
         raise
 
 
+def _same_access(keeper_stat: os.stat_result, link_stat: os.stat_result) -> bool:
+    """Совпадают ли права, которые жёсткая ссылка неизбежно объединит.
+
+    На POSIX режим переносится на обе стороны, поэтому разные права — отказ.
+    На Windows ``st_mode`` описывает только атрибут «только чтение», а доступ
+    задают ACL, которые принадлежат самому файлу и переходят со ссылкой.
+    """
+    if os.name == "nt":
+        return True
+    return (stat_module.S_IMODE(keeper_stat.st_mode)
+            == stat_module.S_IMODE(link_stat.st_mode))
+
+
 def dedupe(root: str, dry_run: bool = False) -> dict:
     """Заменяет дубликаты жёсткими ссылками; возвращает статистику."""
     if not os.path.isdir(root):
@@ -92,8 +105,7 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
             if (keeper_stat.st_ino == link_stat.st_ino
                     and keeper_stat.st_dev == link_stat.st_dev):
                 continue  # уже связано: повторный запуск ничего не меняет
-            if stat_module.S_IMODE(keeper_stat.st_mode) != \
-                    stat_module.S_IMODE(link_stat.st_mode):
+            if not _same_access(keeper_stat, link_stat):
                 # Одинаковые байты, разные права: жёсткая ссылка их объединит.
                 failed += 1
                 continue

@@ -18,6 +18,7 @@ import plistlib
 import re
 import shutil
 import sys
+import threading
 import traceback
 import unicodedata
 import uuid
@@ -387,6 +388,9 @@ def _reset_log_dirs() -> None:
     _LOG_UNUSABLE.clear()
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log(event: str, **fields: object) -> None:
     """Append one sanitized diagnostic line; logging must never break the app.
 
@@ -404,14 +408,17 @@ def log(event: str, **fields: object) -> None:
         return
     for attempt in (0, 1):
         try:
-            path = log_path()
-            if not _safe_log_file(path):
-                # Today's file was replaced by a link into the bundle: never write there.
-                _forget_log_dir()
-                continue
-            make_private_dir(path.parent)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+            # Один писатель на процесс: на Windows параллельные append из
+            # потоков теряли записи, а журнал обязан быть полным.
+            with _LOG_LOCK:
+                path = log_path()
+                if not _safe_log_file(path):
+                    # Today's file was replaced by a link into the bundle: never write there.
+                    _forget_log_dir()
+                    continue
+                make_private_dir(path.parent)
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
             return
         except Exception:
             if attempt:
