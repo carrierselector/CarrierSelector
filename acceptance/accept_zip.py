@@ -54,7 +54,12 @@ def check(name: str, ok: bool | None, detail: str) -> None:
 
 def tail(proc: subprocess.CompletedProcess, limit: int = 400) -> str:
     """Хвост вывода процесса: причина отказа должна быть видна в отчёте."""
-    text = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    parts = []
+    for stream in (proc.stdout, proc.stderr):
+        if isinstance(stream, bytes):
+            stream = stream.decode("utf-8", "replace")
+        parts.append(stream or "")
+    text = "".join(parts).strip()
     return text[-limit:].replace("\n", " | ") if text else "вывод пуст"
 
 
