@@ -17,8 +17,10 @@ on:
       - "tests/**"
 
 concurrency:
-  group: gui-${{ github.ref }}
-  cancel-in-progress: true
+  # Уникальная группа на запуск: отмена предыдущего прогона не должна
+  # снимать задания нового.
+  group: gui-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   PYTHON_VERSION: "3.14"

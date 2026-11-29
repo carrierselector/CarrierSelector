@@ -10,8 +10,8 @@ on:
   workflow_call:
 
 concurrency:
-  group: acceptance-${{ github.ref }}
-  cancel-in-progress: true
+  group: acceptance-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   PYTHON_VERSION: "3.14"
