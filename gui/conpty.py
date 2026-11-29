@@ -639,6 +639,7 @@ class WinPty:
         self.reader_error = ""
         self.reader_eof = False
         self.transport_error = ""
+        self._exit_status = None
         self._proc = PtyProcess.spawn(
             list(argv), env=dict(env), dimensions=(self.rows, self.cols))
         self.pid = int(self._proc.pid)
@@ -655,7 +656,14 @@ class WinPty:
                 try:
                     data = self._proc.read(65536)
                 except EOFError:
+                    # Конец потока означает, что клиент закрыл консоль.
+                    # Код возврата забираем здесь: опрос isalive() после
+                    # завершения может остаться «живым» и окно не узнает выход.
                     self.reader_eof = True
+                    try:
+                        self._exit_status = self._proc.wait()
+                    except (EOFError, OSError, ValueError) as exc:
+                        self.diagnostics.append(f"wait: {exc!r}")
                     return
                 except (OSError, ValueError) as exc:
                     self.reader_error = repr(exc)
@@ -710,19 +718,29 @@ class WinPty:
 
     def poll(self):
         """Только настоящий код выхода; сбой опроса не выдаётся за успех."""
+        if self._exit_status is not None:
+            return self._exit_status
         try:
             if self._proc.isalive():
                 return None
             status = self._proc.exitstatus
+            if status is None:
+                status = self._proc.wait()
         except (EOFError, OSError, ValueError) as exc:
             self.transport_error = repr(exc)
             self.diagnostics.append(f"poll: {exc!r}")
             return None
-        return status
+        if status is None:
+            return None
+        self._exit_status = int(status)
+        return self._exit_status
 
     def kill(self) -> None:
         try:
             self._proc.terminate(force=True)
+            status = self._proc.exitstatus
+            if status is not None:
+                self._exit_status = int(status)
         except (EOFError, OSError, ValueError) as exc:
             self.diagnostics.append(f"kill: {exc!r}")
 
