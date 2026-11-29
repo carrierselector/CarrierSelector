@@ -822,6 +822,22 @@ class PtySession:
         """Диагностика терминала нужна тестам и журналу, но её может не быть."""
         return list(getattr(self.term, "diagnostics", []))
 
+    @property
+    def read_calls(self):
+        return int(getattr(self.term, "read_calls", 0))
+
+    @property
+    def bytes_read(self):
+        return int(getattr(self.term, "bytes_read", 0))
+
+    @property
+    def reader_started(self):
+        return bool(getattr(self.term, "reader_started", False))
+
+    @property
+    def reader_error(self):
+        return str(getattr(self.term, "reader_error", ""))
+
     def read(self, limit=65536) -> bytes:
         if self.term is not None:
             return self.term.read(limit)

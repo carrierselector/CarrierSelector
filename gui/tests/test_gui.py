@@ -2231,7 +2231,12 @@ class ConPtyNativeTests(unittest.TestCase):
                       f"threads={threads}")
         self.assertTrue(term.resize(100, 30))
         self.assertTrue(term.terminate(grace=10.0, confirmed=lambda: True))
-        self.assertIsNotNone(term.poll())
+        # Подтверждённое завершение не обязано быть мгновенным: ждём реальный
+        # код выхода, иначе проверка зависела бы от скорости планировщика.
+        deadline = time.time() + 10
+        while time.time() < deadline and term.poll() is None:
+            time.sleep(0.05)
+        self.assertIsNotNone(term.poll(), "процесс не завершился после остановки")
 
 
 @unittest.skipUnless(os.name == "nt", "бэкенд псевдоконсоли проверяется на Windows")
