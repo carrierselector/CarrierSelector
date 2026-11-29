@@ -68,6 +68,7 @@ jobs:
               raise SystemExit("нужен Tk не ниже 8.6: без него окно не собрать")
           PY
       - name: Check that no test module stopped being discovered
+        shell: bash
         run: PYTHONPATH=. python tools/check_test_discovery.py
       - name: Core tests
         run: python -m unittest discover -s tests -v
