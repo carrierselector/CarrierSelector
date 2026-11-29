@@ -2218,12 +2218,49 @@ class ConPtyNativeTests(unittest.TestCase):
         while time.time() < deadline and b"conpty-ok" not in data:
             data += term.read()
             time.sleep(0.05)
+        threads = [(thread.name, thread.ident, thread.is_alive())
+                   for thread in threading.enumerate()]
         self.assertIn(b"conpty-ok", data,
                       f"pid={term.pid} poll={term.poll()} "
-                      f"diagnostics={getattr(term, 'diagnostics', [])}")
+                      f"reader_started={getattr(term, 'reader_started', None)} "
+                      f"read_calls={getattr(term, 'read_calls', None)} "
+                      f"bytes={getattr(term, 'bytes_read', None)} "
+                      f"error={getattr(term, 'reader_error', '')} "
+                      f"diagnostics={getattr(term, 'diagnostics', [])} "
+                      f"threads={threads}")
         self.assertTrue(term.resize(100, 30))
         self.assertTrue(term.terminate(grace=10.0, confirmed=lambda: True))
         self.assertIsNotNone(term.poll())
+
+
+@unittest.skipUnless(os.name == "nt", "поток ConPTY проверяется на Windows")
+class ConPtyStreamTests(unittest.TestCase):
+    """Поток псевдоконсоли: маркер доходит до конца, ввод возвращается."""
+
+    def test_marker_arrives_and_input_round_trips(self):
+        import conpty
+
+        payload = "print('marker-1', flush=True); import sys;"
+        term = conpty.ConPty(
+            [sys.executable, "-u", "-c",
+             payload + " sys.stdout.write('ready');sys.stdout.flush();"
+                       "line=sys.stdin.readline();print('got:'+line.strip(), flush=True)"],
+            dict(os.environ), 80, 25)
+        self.addCleanup(term.close)
+        deadline = time.time() + 30
+        data = b""
+        while time.time() < deadline and b"ready" not in data:
+            data += term.read()
+            time.sleep(0.05)
+        self.assertIn(b"marker-1", data, term.diagnostics)
+        self.assertIn(b"ready", data, term.diagnostics)
+        term.send(b"ping\r")
+        while time.time() < deadline and b"got:ping" not in data:
+            data += term.read()
+            time.sleep(0.05)
+        self.assertIn(b"got:ping", data,
+                      f"read_calls={term.read_calls} bytes={term.bytes_read} "
+                      f"error={term.reader_error} {term.diagnostics}")
 
 
 class ConPtyLifecycleTests(unittest.TestCase):

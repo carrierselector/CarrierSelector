@@ -40,16 +40,6 @@ class ConPtyError(RuntimeError):
     """ConPTY недоступен или не смог запустить процесс."""
 
 
-class _SECURITY_ATTRIBUTES(ctypes.Structure):
-    """Права наследования дескрипторов при CreatePipe."""
-
-    _fields_ = [
-        ("nLength", ctypes.c_ulong),
-        ("lpSecurityDescriptor", ctypes.c_void_p),
-        ("bInheritHandle", ctypes.c_int),
-    ]
-
-
 def _load():
     if not IS_WINDOWS:
         raise ConPtyError("ConPTY доступен только на Windows")
@@ -153,6 +143,12 @@ class ConPty:
 
     def __init__(self, argv, env, cols=100, rows=30):
         self._k32, self._COORD, self._SIEX, self._PI = _load()
+        # Диагностика обмена: тест должен отличать заблокированное чтение
+        # от упавшего потока, а не догадываться по пустому выводу.
+        self.read_calls = 0
+        self.bytes_read = 0
+        self.reader_started = False
+        self.reader_error = ""
         self.argv = list(argv)
         self.env = dict(env)
         self.cols = max(1, int(cols))
@@ -197,10 +193,6 @@ class ConPty:
             if k32.CreatePseudoConsole(
                     size, in_read, out_write, 0, ctypes.byref(hpc)) != 0:
                 raise ConPtyError("CreatePseudoConsole не удался")
-            # Концы, которые уже получила псевдоконсоль, родителю не нужны.
-            for handle in (in_read, out_write):
-                k32.CloseHandle(handle)
-            in_read = out_write = None
 
             attributes = self._attributes(hpc)
             startup = self._SIEX()
@@ -218,6 +210,11 @@ class ConPty:
                 self.diagnostics.append(
                     f"CreateProcessW err={ctypes.get_last_error()}")
                 raise ConPtyError(f"CreateProcessW не удался: {ctypes.get_last_error()}")
+            # Родительские копии концов псевдоконсоли закрываются только после
+            # создания процесса: до этого их держит инициализация консоли.
+            for handle in (in_read, out_write):
+                k32.CloseHandle(handle)
+            in_read = out_write = None
         finally:
             if attributes is not None:
                 k32.DeleteProcThreadAttributeList(attributes)
@@ -263,21 +260,15 @@ class ConPty:
             raise ConPtyError("ConPTY доступен только на Windows")
 
     def _pipe(self):
-        """Пара анонимных каналов с наследуемыми дескрипторами.
+        """Пара анонимных каналов; наследование не требуется.
 
-        Клиент псевдоконсоли получает концы каналов при создании процесса,
-        поэтому каналы создаются наследуемыми; родительские концы
-        (``in_write`` и ``out_read``) затем лишаются наследования, чтобы не
-        утекать в дочерний процесс.
+        Концы псевдоконсоли передаются в CreatePseudoConsole, клиент получает
+        консоль от системы. Родительские концы (in_write, out_read) затем
+        лишаются наследования, чтобы не утекать в дочерний процесс.
         """
         read = ctypes.c_void_p()
         write = ctypes.c_void_p()
-        attrs = _SECURITY_ATTRIBUTES()
-        attrs.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
-        attrs.lpSecurityDescriptor = None
-        attrs.bInheritHandle = True
-        if not self._k32.CreatePipe(
-                ctypes.byref(read), ctypes.byref(write), ctypes.byref(attrs), 0):
+        if not self._k32.CreatePipe(ctypes.byref(read), ctypes.byref(write), None, 0):
             raise ConPtyError("CreatePipe не удался")
         return int(read.value or 0), int(write.value or 0)
 
@@ -305,11 +296,13 @@ class ConPty:
         except BaseException as exc:  # noqa: BLE001 - диагностика не должна теряться
             import traceback
 
+            self.reader_error = repr(exc)
             self.diagnostics.append(
                 f"read_loop: {exc!r} {traceback.format_exc(limit=3)}")
             self._queue.put(b"")
 
     def _read_loop_body(self) -> None:
+        self.reader_started = True
         buffer = ctypes.create_string_buffer(8192)
         read = ctypes.c_ulong(0)
         handle = self._out_read
@@ -318,11 +311,13 @@ class ConPty:
         while handle:
             ok = self._k32.ReadFile(
                 handle, buffer, len(buffer), ctypes.byref(read), None)
+            self.read_calls += 1
             if not ok or read.value == 0:
                 self.diagnostics.append(
-                    f"ReadFile ok={bool(ok)} read={read.value} "
+                    f"ReadFile #{self.read_calls} ok={bool(ok)} read={read.value} "
                     f"err={ctypes.get_last_error()} exit={self._exit_code}")
                 break
+            self.bytes_read += read.value
             self._queue.put(bytes(buffer[: read.value]))
         self._queue.put(b"")
 
