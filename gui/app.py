@@ -1004,14 +1004,10 @@ class PtySession:
             self.close()
             return True
         if menu_exit and self.term is not None:
-            # На Windows Ctrl+C только прерывает действие: меню продолжает
-            # работать. Штатный выход из меню — пункт 0; он нужен только
-            # диагностическому запуску, где никакая операция не выполняется.
-            # Ctrl+C здесь не отправляется: он сменил бы приглашение и съел
-            # команду выхода. Пустая строка закрывает приглашение «Нажмите
-            # Enter, чтобы вернуться в меню», если действие уже выполнено,
-            # и безвредна на самом меню.
-            self.term.send(b"\r0\r")
+            # На Windows Ctrl+C внутри действия только прерывает операцию:
+            # программа остаётся в меню. Штатный выход — пункт 0, но точную
+            # команду выбирает окно по видимому приглашению, а не догадка.
+            self.term.send(menu_exit)
         else:
             try:
                 self.signal_term()
@@ -2434,7 +2430,9 @@ class App:
             try:
                 options = {"confirmed": self._stop_confirmed}
                 if getattr(self, "diagnostic", False):
-                    options["menu_exit"] = True
+                    command = self._diagnostic_menu_exit()
+                    if command:
+                        options["menu_exit"] = command
                 stopped = self.session.terminate(**options)
             finally:
                 self._closing = False
@@ -2459,6 +2457,42 @@ class App:
                 self._remove_own_state()
             finally:
                 self.root.destroy()
+
+    MENU_PROMPT = "Выберите действие:"
+    PAUSE_PROMPT = "Нажмите Enter"
+
+    def _tail_text(self, lines: int = 8) -> str:
+        """Последние строки того, что видит пользователь."""
+        try:
+            text = self.screen.plain_text(self.offset)
+        except Exception:  # noqa: BLE001 - экран не должен мешать закрытию
+            return ""
+        return "\n".join(text.splitlines()[-lines:])
+
+    def _diagnostic_menu_exit(self):
+        """Команда выхода из меню по текущему приглашению.
+
+        Возвращает байты команды или None, если состояние неизвестно: в этом
+        случае окно ничего не подаёт и сообщает о неудаче, а не угадывает.
+        """
+        if self.session is None or getattr(self.session, "term", None) is None:
+            return None
+        tail = self._tail_text()
+        if self.MENU_PROMPT in tail:
+            return b"0\r"
+        if self.PAUSE_PROMPT in tail:
+            # Сначала закрываем приглашение Enter, затем ждём НОВОЕ меню.
+            self.session.send(b"\r")
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                self._pump_once()
+                if self.MENU_PROMPT in self._tail_text():
+                    return b"0\r"
+                time.sleep(0.05)
+            self.diagnostics_note = "приглашение меню не появилось после Enter"
+            return None
+        self.diagnostics_note = "приглашение CLI не распознано"
+        return None
 
     def _poll_close(self) -> None:
         """Ждём подтверждения остановки, не прерывая очистку операции."""

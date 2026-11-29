@@ -546,51 +546,52 @@ class MenuParityTests(unittest.TestCase):
 
 
 class DiagnosticExitTests(unittest.TestCase):
-    """Диагностический запуск закрывается сам: меню выходит по пункту 0."""
+    """Выход из меню по видимому приглашению, без догадок и лишних команд."""
 
-    def _session(self, sent):
-        class FakeTerm:
-            def send(self, data):
-                sent.append(data)
+    def _app(self, text):
+        app = gui_app.App.__new__(gui_app.App)
+        app.offset = 0
+        app.diagnostic = True
+        app.diagnostics_note = ""
+        app.screen = mock.Mock()
+        app.screen.plain_text.return_value = text
+        app._pump_once = lambda: None
+        app.session = mock.Mock()
+        app.session.term = mock.Mock()
+        return app
 
-        session = gui_app.PtySession.__new__(gui_app.PtySession)
-        session.term = FakeTerm()
-        session.proc = None
-        session.master = None
-        session.pending = b""
-        session.alive = True
-        session.exit_code = None
-        session.closed = False
+    def test_menu_prompt_gets_exit_choice(self):
+        app = self._app("0. Выход\nВыберите действие: ")
+        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
 
-        def poll():
-            return 0 if sent else None
+    def test_pause_gets_enter_then_exit_choice(self):
+        app = self._app("Действие прервано.\nНажмите Enter, чтобы вернуться в меню... ")
+        answers = iter(["Нажмите Enter, чтобы вернуться в меню... ",
+                        "0. Выход\nВыберите действие: "])
+        app._pump_once = lambda: app.screen.plain_text.return_value
 
-        session.poll = poll
-        session.close = lambda: None
+        def plain_text(_offset=0):
+            try:
+                return next(answers)
+            except StopIteration:
+                return "0. Выход\nВыберите действие: "
 
-        def signal_term():
-            sent.append(b"CTRL-C")
+        app.screen.plain_text.side_effect = plain_text
+        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
+        app.session.send.assert_called_once_with(b"\r")
 
-        session.signal_term = signal_term
-        return session
+    def test_unknown_prompt_sends_nothing(self):
+        app = self._app("Отправляю пакет сброса...")
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
+        self.assertTrue(app.diagnostics_note, "неудача должна быть записана")
 
-    def test_diagnostic_run_asks_menu_to_exit(self):
-        sent = []
-        session = self._session(sent)
-        self.assertTrue(session.terminate(grace=0.2, menu_exit=True))
-        self.assertIn(b"\r0\r", sent,
-                      "меню не получило команду выхода после приглашения Enter")
-        self.assertNotIn(b"CTRL-C", sent,
-                         "Ctrl+C сменил бы приглашение и съел команду выхода")
-
-    def test_interactive_close_keeps_safe_behaviour(self):
-        """Без диагностического режима окно не шлёт пункт меню само."""
-        sent = []
-        session = self._session(sent)
-        session.poll = lambda: None
-        self.assertFalse(session.terminate(grace=0.2, menu_exit=False))
-        self.assertEqual([b"CTRL-C"], sent,
-                         "обычное закрытие прерывает действие, а не выходит из меню")
+    def test_operation_gets_no_menu_sequence(self):
+        """Во время операции окно не подаёт пункты меню (R5)."""
+        app = self._app("Пакеты сброса отправлены. Перезагружаю iPhone...")
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
 
 
 class ApnHelpViewportTests(unittest.TestCase):
