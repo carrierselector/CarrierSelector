@@ -2469,6 +2469,11 @@ class App:
             finally:
                 self.root.destroy()
 
+    # Единственные сценарии, для которых разрешён выход из меню по пункту 0.
+    # Это ограничение проверяется кодом, а не соглашением: иначе ввод попал бы
+    # в произвольную команду сценария.
+    ALLOWED_DIAGNOSTIC_SCRIPTS = ("", "1=t,2=,3=-1")
+
     # Сравниваются приглашения без пробелов: перенос строки не ломает проверку.
     MENU_PROMPT = "Выберитедействие:"
     PAUSE_PROMPT = "НажмитеEnter,чтобывернутьсявменю..."
@@ -2506,6 +2511,10 @@ class App:
         Возвращает байты команды или None, если состояние неизвестно.
         """
         if self.session is None or getattr(self.session, "term", None) is None:
+            return None
+        script = getattr(self, "diagnostic_script", "")
+        if script not in self.ALLOWED_DIAGNOSTIC_SCRIPTS:
+            self.diagnostics_note = "сценарий вне разрешённого диагностического набора"
             return None
         if getattr(self, "_script_pending", 0) > 0:
             # Сценарий ещё выполняется: подавать выход нельзя, ввод в очереди.
@@ -2797,6 +2806,10 @@ def main(argv=None) -> int:
     # Пока сценарий не выполнен, состояние CLI неизвестно: окно не должно
     # подавать команды выхода, иначе они попадут в ещё не отработанный ввод.
     app._script_pending = len(steps)
+    # Разрешённый набор диагностических сценариев: только он даёт окну право
+    # просить меню о выходе. Любой другой ввод — вне границы, и тогда окно
+    # ничего не подаёт.
+    app.diagnostic_script = args.script.strip()
 
     def play_scripted(what):
         app._script_pending = max(0, getattr(app, "_script_pending", 1) - 1)

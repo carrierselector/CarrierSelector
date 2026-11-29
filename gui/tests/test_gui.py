@@ -552,6 +552,7 @@ class DiagnosticExitTests(unittest.TestCase):
         app = gui_app.App.__new__(gui_app.App)
         app.offset = 40
         app.diagnostic = True
+        app.diagnostic_script = ""
         app.diagnostics_note = ""
         app.screen = mock.Mock()
         texts = {"live": live, "view": view if view is not None else live}
@@ -653,6 +654,14 @@ class DiagnosticExitTests(unittest.TestCase):
         self.assertIsNone(app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
         self.assertIn("сценарию", app.diagnostics_note)
+
+    def test_foreign_script_is_outside_the_boundary(self):
+        """Сценарий вне разрешённого набора не получает команду выхода."""
+        app = self._app("0. Выход\nВыберите действие: ")
+        app.diagnostic_script = "1=r,2=r"
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
+        self.assertIn("вне разрешённого", app.diagnostics_note)
 
     def test_unknown_prompt_sends_nothing(self):
         app = self._app("Отправляю пакет сброса...")
