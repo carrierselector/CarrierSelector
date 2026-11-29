@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 import stat as stat_module
 import sys
@@ -25,14 +26,19 @@ def _digest(path: str, size: int) -> str:  # noqa: ARG001 - размер уже 
     return sha.hexdigest()
 
 
+_TMP_COUNTER = itertools.count()
+
+
 def _link_over(keeper: str, path: str) -> None:
     """Атомарно подменяет path жёсткой ссылкой, не теряя оригинал при сбое.
 
     os.link во временное имя, затем os.replace: если создание ссылки не
-    удалось, исходный файл остаётся на месте.
+    удалось, исходный файл остаётся на месте. Временное имя короткое: длинное
+    имя вместе с глубоким путём сборки выходит за ограничение Windows на длину
+    пути, и ссылка не создаётся.
     """
-    directory, name = os.path.split(path)
-    tmp = os.path.join(directory, f".dedupe-{os.getpid()}-{name[:80]}")
+    directory, _name = os.path.split(path)
+    tmp = os.path.join(directory, f"~d{next(_TMP_COUNTER):x}")
     try:
         os.link(keeper, tmp)
         os.replace(tmp, path)
@@ -82,6 +88,11 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
     saved_files = 0
     saved_bytes = 0
     failed = 0
+    reasons: list[str] = []
+
+    def note(problem: str) -> None:
+        if len(reasons) < 3:
+            reasons.append(problem)
     for size, paths in by_size.items():
         if size == 0 or len(paths) < 2:
             continue
@@ -115,15 +126,17 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
                 continue
             try:
                 _link_over(keeper, path)
-            except OSError:
+            except OSError as exc:
                 failed += 1
+                note(f"{path}: {exc}")
                 continue
             saved_files += 1
             saved_bytes += size
     walk_failed = len(walk_errors)
     return {"files": total, "linked": saved_files, "bytes": saved_bytes,
             "failed": failed + unreadable + walk_failed,
-            "unreadable": unreadable, "walk_errors": walk_failed}
+            "unreadable": unreadable, "walk_errors": walk_failed,
+            "reasons": reasons}
 
 
 def main(argv: list[str]) -> int:
@@ -144,6 +157,8 @@ def main(argv: list[str]) -> int:
         print(f"не удалось обработать файлов: {stats['failed']}", file=sys.stderr)
         if stats["walk_errors"]:
             print(f"ошибок обхода каталога: {stats['walk_errors']}", file=sys.stderr)
+        for reason in stats.get("reasons", ()):
+            print(f"  {reason}", file=sys.stderr)
         return 1
     return 0
 
