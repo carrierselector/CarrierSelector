@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib.util
+from types import SimpleNamespace
 import json
 import io
 import os
@@ -567,23 +568,51 @@ class ThirdPartyNoticeTests(unittest.TestCase):
         self.assertEqual([("_sysconfigdata__darwin_darwin", "-", "-"),
                           ("_sysconfigdata__linux_x86_64-linux-gnu", "-", "-")], rows)
 
-    def test_legacy_lib_module_uses_its_distribution_files(self):
-        """pywin32 держит win32con в win32/lib: владелец доказывается файлами."""
-        with mock.patch.object(self.notices, "distribution_index", return_value={}), \
-                mock.patch.object(self.notices, "legacy_lib_owners",
-                                  return_value={"win32con": {"pywin32"}}), \
-                mock.patch.object(self.notices.metadata, "version", return_value="312"):
-            rows = self.notices.inventory_rows({"win32con"})
-        self.assertEqual([("win32con", "pywin32", "312")], rows)
+    @staticmethod
+    def fake_dist(name, files):
+        """Минимальный дистрибутив для проверки настоящего резолвера."""
+        return SimpleNamespace(metadata={"Name": name}, files=list(files))
 
-    def test_ambiguous_legacy_lib_module_stops_the_build(self):
-        """Два владельца одного модуля — неопределённость, а не выбор наугад."""
-        with mock.patch.object(self.notices, "distribution_index", return_value={}), \
-                mock.patch.object(self.notices, "legacy_lib_owners",
-                                  return_value={"winerror": {"pywin32", "other"}}):
-            with self.assertRaises(self.notices.InventoryError) as caught:
-                self.notices.inventory_rows({"winerror"})
+    def real_resolver(self, distributions, packages):
+        metadata = self.notices.metadata
+        return (
+            mock.patch.object(metadata, "packages_distributions", return_value=packages),
+            mock.patch.object(metadata, "distributions", return_value=distributions),
+            mock.patch.object(metadata, "version", return_value="312"),
+        )
+
+    def test_real_resolver_maps_pywin32_distutils_modules(self):
+        """pywin32 держит win32con в win32/lib: владелец доказывается файлами."""
+        dist = self.fake_dist("pywin32", ["win32/lib/win32con.py",
+                                          "win32/lib/winerror.py",
+                                          "win32/lib/win32evtlogutil.py"])
+        packages = {"win32": ["pywin32"]}
+        patches = self.real_resolver([dist], packages)
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        rows = self.notices.inventory_rows(
+            {"win32con", "winerror", "win32evtlogutil"})
+        self.assertEqual([("win32con", "pywin32", "312"),
+                          ("win32evtlogutil", "pywin32", "312"),
+                          ("winerror", "pywin32", "312")], rows)
+
+    def test_real_resolver_rejects_ambiguous_and_unknown(self):
+        """Два владельца и модуль без владельца — ошибка сборки, не выбор наугад."""
+        first = self.fake_dist("pywin32", ["win32/lib/winerror.py"])
+        second = self.fake_dist("other", ["otherpkg/lib/winerror.py"])
+        packages = {"win32": ["pywin32"], "otherpkg": ["other"]}
+        patches = self.real_resolver([first, second], packages)
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        with self.assertRaises(self.notices.InventoryError) as caught:
+            self.notices.inventory_rows({"winerror"})
         self.assertIn("winerror", str(caught.exception))
+        with self.assertRaises(self.notices.InventoryError) as caught:
+            self.notices.inventory_rows({"pythonwin_absent"})
+        self.assertIn("pythonwin_absent", str(caught.exception))
+
 
     def test_mapped_component_without_metadata_stops_the_build(self):
         """Потеря метаданных на сборочной машине не убирает компонент молча."""

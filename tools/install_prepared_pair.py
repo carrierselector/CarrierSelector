@@ -20,6 +20,7 @@ import os
 import plistlib
 import re
 import stat
+from typing import Callable
 import sys
 import tempfile
 import zipfile
@@ -427,24 +428,28 @@ async def wait_for_verified_state(
     desired_identifier: str,
     desired_version: str,
     expected_serial: str | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, object] | None:
     from pymobiledevice3.usbmux import list_devices
 
     if not expected_serial:
         return None
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + args.verify_timeout
+    # Часы можно подменить: тест управляет временем сам и не зависит от
+    # загрузки машины. По умолчанию — часы работающего цикла.
+    now = clock or loop.time
+    deadline = now() + args.verify_timeout
     disconnected = False
-    while loop.time() < deadline:
+    while now() < deadline:
         try:
-            remaining = deadline - loop.time()
+            remaining = deadline - now()
             devices = await asyncio.wait_for(list_devices(), min(10, remaining))
             present = any(getattr(device, "connection_type", "") == "USB"
                           and str(getattr(device, "serial", "")) == expected_serial for device in devices)
             if not present:
                 disconnected = True
             elif disconnected:
-                remaining = deadline - loop.time()
+                remaining = deadline - now()
                 if remaining <= 0:
                     break
                 state = await asyncio.wait_for(read_state(args.slot), min(20, remaining))
@@ -455,7 +460,7 @@ async def wait_for_verified_state(
                         return state
         except (BuildError, OSError, asyncio.TimeoutError, RuntimeError, PyMobileDevice3Exception):
             pass
-        await asyncio.sleep(min(VERIFY_POLL_INTERVAL, max(0, deadline - loop.time())))
+        await asyncio.sleep(min(VERIFY_POLL_INTERVAL, max(0, deadline - now())))
     return None
 
 

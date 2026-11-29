@@ -241,26 +241,39 @@ class ResetLivenessTests(unittest.IsolatedAsyncioTestCase):
 
 class RestartVerificationTests(unittest.IsolatedAsyncioTestCase):
     async def verify(self, devices, state, timeout=1.0):
-        # Положительные случаи должны дожить до второго опроса: короткий
-        # дедлайн на медленном раннере успевал истечь до чтения состояния,
-        # и тест падал не из-за поведения программы.
+        # Время управляется тестом: часы подставляются явно, а шаг опроса
+        # сдвигает их сам. Результат не зависит от загрузки машины.
         args = argparse.Namespace(slot="test", direction="forward", verify_timeout=timeout)
+        clock = {"now": 0.0}
+
         async def poll():
             return devices.pop(0) if len(devices) > 1 else devices[0]
+
+        async def step(delay):
+            clock["now"] += delay if delay > 0 else 0.001
+
         with mock.patch("pymobiledevice3.usbmux.list_devices", side_effect=poll), \
                 mock.patch.object(installer, "read_state", mock.AsyncMock(return_value=state)), \
                 mock.patch.object(installer, "check_state"), \
-                mock.patch.object(installer, "VERIFY_POLL_INTERVAL", 0.001):
-            return await installer.wait_for_verified_state(args, {}, "com.apple.test", "1.0", "phone-a")
+                mock.patch.object(installer, "VERIFY_POLL_INTERVAL", 0.25), \
+                mock.patch.object(installer.asyncio, "sleep", step):
+            return await installer.wait_for_verified_state(
+                args, {}, "com.apple.test", "1.0", "phone-a", clock=lambda: clock["now"])
 
     async def test_reboot_and_same_phone_required(self):
         phone = SimpleNamespace(connection_type="USB", serial="phone-a")
         good = {"udid": "phone-a", "bundle_identifier": "com.apple.test", "bundle_version": "1.0"}
         wrong = dict(good, udid="phone-b")
-        self.assertIsNone(await self.verify([[phone]], good, timeout=0.02))
+        self.assertIsNone(await self.verify([[phone]], good))
         self.assertIsNone(await self.verify([[], [phone]], wrong))
         self.assertEqual(await self.verify([[], [phone]], good), good)
-        self.assertIsNone(await self.verify([[]], good, timeout=0.02))
+        self.assertIsNone(await self.verify([[]], good))
+
+    async def test_deadline_is_enforced_on_the_injected_clock(self):
+        """Дедлайн считается по подставленным часам, а не по реальному времени."""
+        phone = SimpleNamespace(connection_type="USB", serial="phone-a")
+        good = {"udid": "phone-a", "bundle_identifier": "com.apple.test", "bundle_version": "1.0"}
+        self.assertIsNone(await self.verify([[], [phone]], good, timeout=0.1))
 
 
 if __name__ == "__main__":
