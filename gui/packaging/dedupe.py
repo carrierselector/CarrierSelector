@@ -63,8 +63,23 @@ def _same_access(keeper_stat: os.stat_result, link_stat: os.stat_result) -> bool
             == stat_module.S_IMODE(link_stat.st_mode))
 
 
+def _long_path(root: str) -> str:
+    """Путь без ограничения длины на Windows.
+
+    Сборка PyInstaller кладёт файлы глубоко, и обычный путь длиннее 260
+    символов не открывается: такие файлы выглядели «нечитаемыми».
+    """
+    if os.name != "nt":
+        return root
+    absolute = os.path.abspath(root)
+    if absolute.startswith("\\\\?\\"):
+        return absolute
+    return "\\\\?\\" + absolute
+
+
 def dedupe(root: str, dry_run: bool = False) -> dict:
     """Заменяет дубликаты жёсткими ссылками; возвращает статистику."""
+    root = _long_path(root)
     if not os.path.isdir(root):
         raise FileNotFoundError(root)
     by_size: dict[int, list[str]] = {}
@@ -78,9 +93,10 @@ def dedupe(root: str, dry_run: bool = False) -> dict:
                 continue
             try:
                 stat = os.stat(path)
-            except OSError:
+            except OSError as exc:
                 # Нечитаемый файл — это не «нет дубликатов», а сбой обхода.
                 unreadable += 1
+                note(f"{path}: {exc}")
                 continue
             by_size.setdefault(stat.st_size, []).append(path)
             total += 1
