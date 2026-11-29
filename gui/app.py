@@ -2429,11 +2429,16 @@ class App:
             self._closing = True
             try:
                 options = {"confirmed": self._stop_confirmed}
+                unknown = False
                 if getattr(self, "diagnostic", False):
                     command = self._diagnostic_menu_exit()
                     if command:
                         options["menu_exit"] = command
-                stopped = self.session.terminate(**options)
+                    else:
+                        # Приглашение не доказано: окно не подаёт ни команд,
+                        # ни Ctrl+C и закрывается с записанной причиной.
+                        unknown = True
+                stopped = True if unknown else self.session.terminate(**options)
             finally:
                 self._closing = False
             if not stopped:
@@ -2459,40 +2464,63 @@ class App:
                 self.root.destroy()
 
     MENU_PROMPT = "Выберите действие:"
-    PAUSE_PROMPT = "Нажмите Enter"
+    PAUSE_PROMPT = "Нажмите Enter, чтобы вернуться в меню..."
 
-    def _tail_text(self, lines: int = 8) -> str:
-        """Последние строки того, что видит пользователь."""
+    def _live_suffix(self, lines: int = 4) -> str:
+        """Хвост живого документа: последнее, что выдал CLI.
+
+        Берётся не вид пользователя (он может стоять на справке или в старой
+        прокрутке), а конец документа при offset=0: именно там находится
+        текущее приглашение. Пробелы схлопываются: перенос строки внутри
+        приглашения не должен ломать сравнение.
+        """
         try:
-            text = self.screen.plain_text(self.offset)
+            text = self.screen.plain_text(0)
         except Exception:  # noqa: BLE001 - экран не должен мешать закрытию
             return ""
-        return "\n".join(text.splitlines()[-lines:])
+        tail = "\n".join(text.splitlines()[-lines:])
+        return " ".join(tail.split())
+
+    def _drain(self) -> None:
+        """Забирает уже прочитанное, чтобы хвост был актуальным."""
+        try:
+            self._pump_once()
+        except Exception:  # noqa: BLE001 - сбой кадра не должен мешать закрытию
+            pass
 
     def _diagnostic_menu_exit(self):
         """Команда выхода из меню по текущему приглашению.
 
-        Возвращает байты команды или None, если состояние неизвестно: в этом
-        случае окно ничего не подаёт и сообщает о неудаче, а не угадывает.
+        Приглашение доказывается только хвостом живого документа: старая
+        строка в прокрутке или заголовок справки ничего не подтверждают.
+        Возвращает байты команды или None, если состояние неизвестно.
         """
         if self.session is None or getattr(self.session, "term", None) is None:
             return None
-        tail = self._tail_text()
-        if self.MENU_PROMPT in tail:
+        self._drain()
+        suffix = self._live_suffix()
+        if suffix.endswith(self.MENU_PROMPT):
             return b"0\r"
-        if self.PAUSE_PROMPT in tail:
-            # Сначала закрываем приглашение Enter, затем ждём НОВОЕ меню.
+        if suffix.endswith(self.PAUSE_PROMPT):
+            # Приглашение Enter закрывается пустой строкой; команда выхода
+            # отправляется только после НОВОГО вывода с приглашением меню.
+            before = self._live_progress()
             self.session.send(b"\r")
             deadline = time.time() + 3.0
             while time.time() < deadline:
-                self._pump_once()
-                if self.MENU_PROMPT in self._tail_text():
+                self._drain()
+                if self._live_progress() != before and \
+                        self._live_suffix().endswith(self.MENU_PROMPT):
                     return b"0\r"
                 time.sleep(0.05)
             self.diagnostics_note = "приглашение меню не появилось после Enter"
             return None
-        self.diagnostics_note = "приглашение CLI не распознано"
+        self.diagnostics_note = "текущее приглашение CLI не распознано"
         return None
+
+    def _live_progress(self) -> int:
+        """Счётчик дошедшего вывода: доказывает, что пришло новое."""
+        return int(getattr(self.session, "bytes_read", 0))
 
     def _poll_close(self) -> None:
         """Ждём подтверждения остановки, не прерывая очистку операции."""

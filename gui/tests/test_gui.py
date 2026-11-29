@@ -546,18 +546,24 @@ class MenuParityTests(unittest.TestCase):
 
 
 class DiagnosticExitTests(unittest.TestCase):
-    """Выход из меню по видимому приглашению, без догадок и лишних команд."""
+    """Выход из меню по живому приглашению, без догадок и лишних команд."""
 
-    def _app(self, text):
+    def _app(self, live, view=None, progress=1):
         app = gui_app.App.__new__(gui_app.App)
-        app.offset = 0
+        app.offset = 40
         app.diagnostic = True
         app.diagnostics_note = ""
         app.screen = mock.Mock()
-        app.screen.plain_text.return_value = text
+        texts = {"live": live, "view": view if view is not None else live}
+
+        def plain_text(offset=0):
+            return texts["live"] if offset == 0 else texts["view"]
+
+        app.screen.plain_text.side_effect = plain_text
         app._pump_once = lambda: None
         app.session = mock.Mock()
         app.session.term = mock.Mock()
+        app.session.bytes_read = progress
         return app
 
     def test_menu_prompt_gets_exit_choice(self):
@@ -565,19 +571,52 @@ class DiagnosticExitTests(unittest.TestCase):
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
 
-    def test_pause_gets_enter_then_exit_choice(self):
-        app = self._app("Действие прервано.\nНажмите Enter, чтобы вернуться в меню... ")
-        answers = iter(["Нажмите Enter, чтобы вернуться в меню... ",
-                        "0. Выход\nВыберите действие: "])
-        app._pump_once = lambda: app.screen.plain_text.return_value
+    def test_help_view_does_not_hide_live_pause(self):
+        """Заголовок справки в виде не мешает живому приглашению Enter."""
+        live = "Действие прервано.\nНажмите Enter, чтобы вернуться в меню... "
+        view = "Справка: APN и MMS\nВыберите действие: "  # старая прокрутка
+        app = self._app(live, view=view)
+        sent = {"cr": False}
+        app.session.send.side_effect = lambda data: sent.__setitem__("cr", True)
 
-        def plain_text(_offset=0):
-            try:
-                return next(answers)
-            except StopIteration:
-                return "0. Выход\nВыберите действие: "
+        def pump():
+            # Новое приглашение появляется только после Enter.
+            if not sent["cr"]:
+                return
+            app.session.bytes_read += 1
+            app.screen.plain_text.side_effect = lambda offset=0: (
+                "0. Выход\nВыберите действие: " if offset == 0 else view)
 
-        app.screen.plain_text.side_effect = plain_text
+        app._pump_once = pump
+        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
+        app.session.send.assert_called_once_with(b"\r")
+        self.assertEqual(40, app.offset, "позиция чтения не должна меняться")
+
+    def test_old_menu_in_scrollback_while_action_runs(self):
+        """Старое приглашение выше не считается: идёт операция — молчание."""
+        live = ("Выберите действие: \n1. Привязать пакет\n"
+                "Отправляю пакет сброса...\nПерезагружаю iPhone...")
+        app = self._app(live)
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
+        self.assertTrue(app.diagnostics_note)
+
+    def test_old_menu_and_current_pause(self):
+        """Старое меню и текущее приглашение Enter: сначала CR, потом 0."""
+        live = ("0. Выход\nВыберите действие: \n"
+                "Нажмите Enter, чтобы вернуться в меню... ")
+        app = self._app(live)
+        sent = {"cr": False}
+        app.session.send.side_effect = lambda data: sent.__setitem__("cr", True)
+
+        def pump():
+            if not sent["cr"]:
+                return
+            app.session.bytes_read += 1
+            app.screen.plain_text.side_effect = lambda offset=0: (
+                "0. Выход\nВыберите действие: ")
+
+        app._pump_once = pump
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
         app.session.send.assert_called_once_with(b"\r")
 
@@ -587,11 +626,44 @@ class DiagnosticExitTests(unittest.TestCase):
         app.session.send.assert_not_called()
         self.assertTrue(app.diagnostics_note, "неудача должна быть записана")
 
-    def test_operation_gets_no_menu_sequence(self):
-        """Во время операции окно не подаёт пункты меню (R5)."""
-        app = self._app("Пакеты сброса отправлены. Перезагружаю iPhone...")
-        self.assertIsNone(app._diagnostic_menu_exit())
+
+class DiagnosticCloseChainTests(unittest.TestCase):
+    """Настоящая цепочка close -> terminate: неизвестное состояние без ввода."""
+
+    def _app(self, live):
+        app = gui_app.App.__new__(gui_app.App)
+        app.offset = 0
+        app.diagnostic = True
+        app.diagnostics_note = ""
+        app.persist = False
+        app.config = {}
+        app.screen = mock.Mock()
+        app.screen.plain_text.return_value = live
+        app._pump_once = lambda: None
+        app._stop_confirmed = lambda: False
+        app._remove_own_state = lambda: None
+        app.root = mock.Mock()
+        app.root.attributes.return_value = False
+        app.root.geometry.return_value = "80x24"
+        app.session = mock.Mock()
+        app.session.term = mock.Mock()
+        app.session.bytes_read = 1
+        app.session.poll.return_value = None
+        return app
+
+    def test_unknown_state_never_sends_ctrl_c(self):
+        app = self._app("Отправляю пакет сброса...")
+        app.close()
+        app.session.terminate.assert_not_called()
         app.session.send.assert_not_called()
+        app.root.destroy.assert_called_once()
+
+    def test_known_menu_state_reaches_terminate_with_command(self):
+        app = self._app("0. Выход\nВыберите действие: ")
+        app.close()
+        app.session.terminate.assert_called_once()
+        options = app.session.terminate.call_args.kwargs
+        self.assertEqual(b"0\r", options.get("menu_exit"))
 
 
 class ApnHelpViewportTests(unittest.TestCase):
