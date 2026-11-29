@@ -992,7 +992,7 @@ class PtySession:
         except Exception:
             pass
 
-    def terminate(self, grace=5.0, confirmed=None) -> bool:
+    def terminate(self, grace=5.0, confirmed=None, menu_exit=False) -> bool:
         """Мягкое завершение с ожиданием подтверждения и эскалацией.
 
         confirmed — функция без аргументов: дочерний процесс сообщил, что меню
@@ -1007,6 +1007,11 @@ class PtySession:
             self.signal_term()
         except OSError:
             pass
+        if menu_exit and self.term is not None:
+            # На Windows Ctrl+C только прерывает действие: меню продолжает
+            # работать. Штатный выход из меню — пункт 0; он нужен только
+            # диагностическому запуску, где никакая операция не выполняется.
+            self.term.send(b"0\r")
         deadline = time.time() + grace
         while time.time() < deadline:
             if self.poll() is not None:
@@ -1014,6 +1019,8 @@ class PtySession:
                 return True
             if confirmed is not None and confirmed():
                 # Меню закрыто: даём процессу штатно выйти, без SIGKILL.
+                if self.term is not None:
+                    self.term.send(b"0\r")
                 return self._await_exit(ACK_GRACE)
             time.sleep(0.05)
         # Срок вышел без подтверждения: убивать нельзя, окно остаётся открытым.
@@ -2420,7 +2427,9 @@ class App:
         if self.session is not None:
             self._closing = True
             try:
-                stopped = self.session.terminate(confirmed=self._stop_confirmed)
+                stopped = self.session.terminate(
+                    confirmed=self._stop_confirmed,
+                    menu_exit=getattr(self, "diagnostic", False))
             finally:
                 self._closing = False
             if not stopped:
@@ -2683,6 +2692,9 @@ def main(argv=None) -> int:
     if not check_tk():
         return 2
     app = App(version, persist=args.font_size is None)
+    # Диагностический запуск: окно закрывается само, операции не выполняются.
+    app.diagnostic = bool(args.measure or args.dump or args.dump_view
+                          or args.diag_widgets)
     if args.font_size is not None:
         app.set_font_size(args.font_size)
 

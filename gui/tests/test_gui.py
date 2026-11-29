@@ -545,6 +545,45 @@ class MenuParityTests(unittest.TestCase):
             self.assertIn(line, text)
 
 
+class DiagnosticExitTests(unittest.TestCase):
+    """Диагностический запуск закрывается сам: меню выходит по пункту 0."""
+
+    def _session(self, sent):
+        class FakeTerm:
+            def send(self, data):
+                sent.append(data)
+
+        session = gui_app.PtySession.__new__(gui_app.PtySession)
+        session.term = FakeTerm()
+        session.proc = None
+        session.master = None
+        session.pending = b""
+        session.alive = True
+        session.exit_code = None
+        session.closed = False
+
+        def poll():
+            return 0 if sent else None
+
+        session.poll = poll
+        session.close = lambda: None
+        session.signal_term = lambda: None
+        return session
+
+    def test_diagnostic_run_asks_menu_to_exit(self):
+        sent = []
+        session = self._session(sent)
+        self.assertTrue(session.terminate(grace=0.2, menu_exit=True))
+        self.assertIn(b"0\r", sent, "меню не получило команду выхода")
+
+    def test_interactive_close_keeps_safe_behaviour(self):
+        """Без диагностического режима окно не шлёт пункт меню само."""
+        sent = []
+        session = self._session(sent)
+        self.assertFalse(session.terminate(grace=0.2, menu_exit=False))
+        self.assertEqual([], sent)
+
+
 class ApnHelpViewportTests(unittest.TestCase):
     """п.6 в модели экрана: справка 6.5.1 целиком, начало доступно, строки не теряются.
 
