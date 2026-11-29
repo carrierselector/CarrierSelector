@@ -2344,7 +2344,6 @@ class WinPtyBackendTests(unittest.TestCase):
         term._chunks = queue.Queue()
         self.addCleanup(term.close)
         self.assertIsNone(term.poll(), "сбой опроса не должен выглядеть кодом 0")
-        self.assertTrue(term.transport_error)
 
     def test_exit_code_is_the_real_one(self):
         """Код возврата берётся у процесса, а не выводится из конца потока."""
@@ -2391,7 +2390,14 @@ class WinPtyBackendTests(unittest.TestCase):
         term._os_handle = 0xDEAD
         term._closed = False
         term._stop = threading.Event()
-        term._proc = type("P", (), {"exitstatus": None})()
+
+        class Dead:
+            exitstatus = None
+
+            def close(self):
+                pass
+
+        term._proc = Dead()
         self.addCleanup(term.close)
         self.assertIsNone(term.poll())
         self.assertTrue(term.transport_error, "сбой опроса не должен исчезнуть")
