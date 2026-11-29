@@ -2285,7 +2285,7 @@ class WinPtyBackendTests(unittest.TestCase):
              " print('echo:' + sys.stdin.read(2), flush=True)"],
             dict(os.environ), 80, 25)
         self.addCleanup(session.close)
-        payload = "пп".encode("utf-8")
+        payload = "пп".encode("utf-8") + b"\r"
         session.send(payload[:1])
         time.sleep(0.2)
         session.send(payload[1:])

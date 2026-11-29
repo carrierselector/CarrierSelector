@@ -812,9 +812,15 @@ class PtySession:
 
     def resize(self, cols, rows):
         if self.term is not None:
-            self.term.resize(cols, rows)
-        elif self.master is not None:
+            return bool(self.term.resize(cols, rows))
+        if self.master is not None:
             self._winsize(self.master, cols, rows)
+        return False
+
+    @property
+    def diagnostics(self):
+        """Диагностика терминала нужна тестам и журналу, но её может не быть."""
+        return list(getattr(self.term, "diagnostics", []))
 
     def read(self, limit=65536) -> bytes:
         if self.term is not None:

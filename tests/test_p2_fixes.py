@@ -47,9 +47,15 @@ class CatalogReplacementTests(unittest.TestCase):
                 self.assertFalse(backup.exists())
 
     def archive_download(self, content):
+        # Метка времени внутри ZIP фиксирована: иначе контрольная сумма,
+        # посчитанная для проверки, и сумма скачанного файла расходятся на
+        # границе двухсекундного шага DOS и тест падает случайно.
+        stamp = (2020, 1, 1, 0, 0, 0)
+
         def download(url, path):
             with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr("embedded_catalog/catalog.json", content)
+                info = zipfile.ZipInfo("embedded_catalog/catalog.json", date_time=stamp)
+                archive.writestr(info, content)
             return hashlib.sha256(path.read_bytes()).hexdigest()
         return download
 
