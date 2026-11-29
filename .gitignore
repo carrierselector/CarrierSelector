@@ -27,6 +27,9 @@ __pycache__/
 .runtime*/
 .pyinstaller-cache*/
 
+# Local editor settings (never published)
+.vscode/
+
 # OS junk
 .DS_Store
 ._*
