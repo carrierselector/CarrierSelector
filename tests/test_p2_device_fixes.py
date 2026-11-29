@@ -240,8 +240,11 @@ class ResetLivenessTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RestartVerificationTests(unittest.IsolatedAsyncioTestCase):
-    async def verify(self, devices, state):
-        args = argparse.Namespace(slot="test", direction="forward", verify_timeout=0.012)
+    async def verify(self, devices, state, timeout=1.0):
+        # Положительные случаи должны дожить до второго опроса: короткий
+        # дедлайн на медленном раннере успевал истечь до чтения состояния,
+        # и тест падал не из-за поведения программы.
+        args = argparse.Namespace(slot="test", direction="forward", verify_timeout=timeout)
         async def poll():
             return devices.pop(0) if len(devices) > 1 else devices[0]
         with mock.patch("pymobiledevice3.usbmux.list_devices", side_effect=poll), \
@@ -254,10 +257,10 @@ class RestartVerificationTests(unittest.IsolatedAsyncioTestCase):
         phone = SimpleNamespace(connection_type="USB", serial="phone-a")
         good = {"udid": "phone-a", "bundle_identifier": "com.apple.test", "bundle_version": "1.0"}
         wrong = dict(good, udid="phone-b")
-        self.assertIsNone(await self.verify([[phone]], good))
+        self.assertIsNone(await self.verify([[phone]], good, timeout=0.02))
         self.assertIsNone(await self.verify([[], [phone]], wrong))
         self.assertEqual(await self.verify([[], [phone]], good), good)
-        self.assertIsNone(await self.verify([[]], good))
+        self.assertIsNone(await self.verify([[]], good, timeout=0.02))
 
 
 if __name__ == "__main__":

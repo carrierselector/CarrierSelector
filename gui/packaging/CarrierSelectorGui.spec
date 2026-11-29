@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Экспериментальная сборка CarrierSelector.app (этап C, прототип).
 
-Собирается из `_preview/gui/launcher.py`: тот же файл работает и окном, и
+Собирается из `gui/launcher.py`: тот же файл работает и окном, и
 дочерним CLI (`--cs-cli`). Ядро `carrier_app.py` не изменяется.
 
 Каталог операторских пакетов (`embedded_catalog`, 437 МБ) входит в сборку

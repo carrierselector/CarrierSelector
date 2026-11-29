@@ -63,7 +63,7 @@ PYINSTALLER_CONFIG_DIR="$TMPDIR/pyi" packaging/build_app.sh dist
 `CarrierSelector.app`, на Windows и Linux — рядом с исполняемым файлом. Внутрь
 подписанного приложения журналы не пишутся. Если эта папка недоступна, журнал
 уходит в системный каталог (`~/Library/Application Support/CarrierSelector/logs`,
-`%APPDATA%\CarrierSelector\logs`, `~/.local/state/CarrierSelector/logs`).
+`%LOCALAPPDATA%\CarrierSelector\logs`, `~/.local/state/CarrierSelector/logs`).
 Фактический абсолютный путь программа печатает при запуске.
 
 ## Тесты

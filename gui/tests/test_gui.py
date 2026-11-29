@@ -1,7 +1,7 @@
-"""Регрессионные тесты прототипа окна CarrierSelector.
+"""Регрессионные тесты окна CarrierSelector.
 
 Запуск:
-    _preview/venv314build/bin/python -m unittest discover -s _preview/gui/tests -t _preview/gui -v
+    python -m unittest discover -s gui/tests -t gui -v
 """
 
 from __future__ import annotations

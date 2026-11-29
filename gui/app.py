@@ -1,12 +1,12 @@
-"""Прототип собственного окна CarrierSelector со встроенной консолью.
+"""Окно CarrierSelector со встроенной консолью.
 
-Требует Python 3.14 с Tcl/Tk 9: системный Tk 8.5 на macOS 27 не рисует
-содержимое окна (подтверждено владельцем на реальном запуске).
+Требует Python 3.14 с Tcl/Tk 9: системный Tk 8.5 на macOS создаёт окно, но
+не рисует содержимое.
 
 Запуск:
-    _preview/venv314/bin/python _preview/gui/app.py
-    _preview/venv314/bin/python _preview/gui/app.py --theme-report
-    _preview/venv314/bin/python _preview/gui/app.py --diag-widgets
+    python gui/app.py
+    python gui/app.py --theme-report
+    python gui/app.py --diag-widgets
 """
 
 from __future__ import annotations
@@ -2576,12 +2576,12 @@ def check_tk() -> bool:
     try:
         import tkinter
     except ImportError:
-        print("Ошибка: нет tkinter. Запустите прототип через _preview/venv314/bin/python.", file=sys.stderr)
+        print("Ошибка: нет tkinter. Нужен Python с Tk не ниже 8.6.", file=sys.stderr)
         return False
     if tkinter.TkVersion < 8.6:
         print(
             "Ошибка: Tk %s — устаревшая системная привязка, она создаёт пустое окно.\n"
-            "Запустите: _preview/venv314/bin/python _preview/gui/app.py"
+            "Запустите: python gui/app.py"
             % tkinter.TkVersion,
             file=sys.stderr,
         )
@@ -2590,7 +2590,7 @@ def check_tk() -> bool:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Прототип окна CarrierSelector")
+    parser = argparse.ArgumentParser(description="Окно CarrierSelector")
     parser.add_argument("--headless", action="store_true", help="без окна: проверить PTY и парсер")
     parser.add_argument("--script", default="", help="сценарий ввода: '1.5=1,3=^C'")
     parser.add_argument("--diag-widgets", action="store_true", help="дерево виджетов и выход")

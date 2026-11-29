@@ -567,6 +567,24 @@ class ThirdPartyNoticeTests(unittest.TestCase):
         self.assertEqual([("_sysconfigdata__darwin_darwin", "-", "-"),
                           ("_sysconfigdata__linux_x86_64-linux-gnu", "-", "-")], rows)
 
+    def test_legacy_lib_module_uses_its_distribution_files(self):
+        """pywin32 держит win32con в win32/lib: владелец доказывается файлами."""
+        with mock.patch.object(self.notices, "distribution_index", return_value={}), \
+                mock.patch.object(self.notices, "legacy_lib_owners",
+                                  return_value={"win32con": {"pywin32"}}), \
+                mock.patch.object(self.notices.metadata, "version", return_value="312"):
+            rows = self.notices.inventory_rows({"win32con"})
+        self.assertEqual([("win32con", "pywin32", "312")], rows)
+
+    def test_ambiguous_legacy_lib_module_stops_the_build(self):
+        """Два владельца одного модуля — неопределённость, а не выбор наугад."""
+        with mock.patch.object(self.notices, "distribution_index", return_value={}), \
+                mock.patch.object(self.notices, "legacy_lib_owners",
+                                  return_value={"winerror": {"pywin32", "other"}}):
+            with self.assertRaises(self.notices.InventoryError) as caught:
+                self.notices.inventory_rows({"winerror"})
+        self.assertIn("winerror", str(caught.exception))
+
     def test_mapped_component_without_metadata_stops_the_build(self):
         """Потеря метаданных на сборочной машине не убирает компонент молча."""
         metadata = self.notices.metadata

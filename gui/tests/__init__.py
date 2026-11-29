@@ -1,1 +1,1 @@
-"""Тесты прототипа GUI CarrierSelector."""
+"""Тесты графического интерфейса CarrierSelector."""

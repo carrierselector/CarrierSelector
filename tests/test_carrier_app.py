@@ -661,7 +661,7 @@ class CarrierCatalogTests(unittest.TestCase):
         поэтому случайное усечение, замена подробностей кратким перечнем или
         потеря оператора валят тест. Видимость начала и прокрутка проверяются
         отдельно и по фактической сетке:
-        `_preview/gui/tests/test_gui.py::ApnHelpViewportTests`.
+        `gui/tests/test_gui.py::ApnHelpViewportTests`.
         """
         reference = (Path(__file__).parent / "fixtures" / "apn_help_6_5_1.txt").read_text(encoding="utf-8")
         text = carrier_app.APN_HELP_RU

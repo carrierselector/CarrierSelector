@@ -66,6 +66,33 @@ def distribution_index() -> dict[str, tuple[str, ...]]:
     return index
 
 
+def legacy_lib_owners() -> dict[str, set[str]]:
+    """Модули distutils-раскладки: ``<верхний пакет>/lib/<модуль>.py``.
+
+    Такой пакет (pywin32) кладёт ``win32con`` и ``winerror`` не в корень
+    каталога пакетов, поэтому ``packages_distributions()`` про них не знает.
+    Владелец доказывается списком файлов самого дистрибутива, а не списком
+    исключений: модуль без единственного владельца всё равно остановит сборку.
+    """
+    by_dist: dict[str, set[str]] = {}
+    for module, dists in metadata.packages_distributions().items():
+        for name in dists or ():
+            if name:
+                by_dist.setdefault(name, set()).add(module)
+    owners: dict[str, set[str]] = {}
+    for dist in metadata.distributions():
+        name = (dist.metadata["Name"] if dist.metadata else "") or ""
+        tops = by_dist.get(name)
+        if not tops:
+            continue
+        for file in dist.files or ():
+            parts = str(file).replace("\\", "/").split("/")
+            if (len(parts) == 3 and parts[0] in tops and parts[1] == "lib"
+                    and parts[2].endswith(".py")):
+                owners.setdefault(parts[2][:-3], set()).add(name)
+    return owners
+
+
 def payload_root(root: Path) -> Path | None:
     for relative in PAYLOAD_DIRS:
         base = root / relative if relative else root
@@ -103,10 +130,17 @@ def inventory_rows(modules: set[str]) -> list[tuple[str, str, str]]:
     уведомлений, хотя он остаётся в поставке.
     """
     index = distribution_index()
+    legacy: dict[str, set[str]] | None = None
     rows: list[tuple[str, str, str]] = []
     unknown: list[str] = []
     for module in sorted(modules):
         names = index.get(module, ())
+        if not names and module not in FIRST_PARTY_MODULES:
+            if legacy is None:
+                legacy = legacy_lib_owners()
+            owners = legacy.get(module, set())
+            if len(owners) == 1:
+                names = tuple(owners)
         if names:
             for name in names:
                 try:

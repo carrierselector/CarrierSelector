@@ -7,7 +7,7 @@
 #
 # Подпись остаётся ad-hoc (см. build_app.sh). Gatekeeper пропустит такой образ
 # только после явного подтверждения пользователя — подробности и команды в
-# _preview/release/DMG-AND-GATEKEEPER.md.
+# README программы и заметки к выпуску.
 set -euo pipefail
 
 APP="${1:?укажите путь к .app}"
