@@ -625,6 +625,14 @@ class DiagnosticExitTests(unittest.TestCase):
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
         app.session.send.assert_called_once_with(b"\r")
 
+    def test_pending_script_blocks_exit_injection(self):
+        """Пока сценарий не отработан, окно не подаёт команды выхода."""
+        app = self._app("0. Выход\nВыберите действие: ")
+        app._script_pending = 2
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
+        self.assertIn("сценарию", app.diagnostics_note)
+
     def test_unknown_prompt_sends_nothing(self):
         app = self._app("Отправляю пакет сброса...")
         self.assertIsNone(app._diagnostic_menu_exit())

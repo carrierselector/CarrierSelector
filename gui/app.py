@@ -2507,6 +2507,10 @@ class App:
         """
         if self.session is None or getattr(self.session, "term", None) is None:
             return None
+        if getattr(self, "_script_pending", 0) > 0:
+            # Сценарий ещё выполняется: подавать выход нельзя, ввод в очереди.
+            self.diagnostics_note = "ввод по сценарию ещё не отработан"
+            return None
         self._drain()
         suffix = self._live_suffix()
         if suffix.endswith(self.MENU_PROMPT):
@@ -2784,9 +2788,18 @@ def main(argv=None) -> int:
     if args.font_size is not None:
         app.set_font_size(args.font_size)
 
-    for step in filter(None, (s.strip() for s in args.script.split(","))):
+    steps = list(filter(None, (s.strip() for s in args.script.split(","))))
+    # Пока сценарий не выполнен, состояние CLI неизвестно: окно не должно
+    # подавать команды выхода, иначе они попадут в ещё не отработанный ввод.
+    app._script_pending = len(steps)
+
+    def play_scripted(what):
+        app._script_pending = max(0, getattr(app, "_script_pending", 1) - 1)
+        app.play(what)
+
+    for step in steps:
         when, _, what = step.partition("=")
-        app.root.after(int(float(when) * 1000), app.play, what)
+        app.root.after(int(float(when) * 1000), play_scripted, what)
 
     def finish():
         if args.diag_widgets:
