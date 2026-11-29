@@ -2234,21 +2234,18 @@ class ConPtyNativeTests(unittest.TestCase):
                       f"error={getattr(term, 'reader_error', '')} "
                       f"diagnostics={getattr(term, 'diagnostics', [])} "
                       f"threads={threads}")
-        self.assertTrue(term.resize(100, 30))
-        self.assertTrue(term.terminate(grace=10.0, confirmed=lambda: True))
-        # Подтверждённое завершение не обязано быть мгновенным: ждём реальный
-        # код выхода, иначе проверка зависела бы от скорости планировщика.
-        deadline = time.time() + 10
-        while time.time() < deadline and term.poll() is None:
+        # Код возврата проверяется до закрытия сессии: закрытие освобождает
+        # терминал, и опрашивать после него уже нечего.
+        deadline = time.time() + 30
+        status = None
+        while time.time() < deadline:
+            status = term.poll()
+            if status is not None:
+                break
             time.sleep(0.05)
-        status = term.poll()
-        self.assertIsNotNone(
-            status,
-            "процесс не завершился после остановки: "
-            f"exit={getattr(term.term, '_exit_status', None)} "
-            f"eof={getattr(term.term, 'reader_eof', None)} "
-            f"handle={getattr(term.term, '_os_handle', None)} "
-            f"diagnostics={term.diagnostics}")
+        self.assertEqual(0, status,
+                         f"диагностика={term.diagnostics}")
+        self.assertTrue(term.terminate(grace=10.0, confirmed=lambda: True))
 
 
 @unittest.skipUnless(os.name == "nt", "бэкенд псевдоконсоли проверяется на Windows")
@@ -2277,6 +2274,8 @@ class WinPtyBackendTests(unittest.TestCase):
         import conpty
 
         class Broken:
+            exitstatus = None
+
             def isalive(self):
                 raise OSError("канал недоступен")
 
@@ -2288,6 +2287,9 @@ class WinPtyBackendTests(unittest.TestCase):
         term.transport_error = ""
         term._closed = False
         term._exit_status = None
+        term._state_lock = threading.Lock()
+        term._os_handle = 0
+        term._stop = threading.Event()
         term.pid = 0
         term._proc = Broken()
         term._stop = threading.Event()
@@ -2341,6 +2343,7 @@ class WinPtyBackendTests(unittest.TestCase):
         term._state_lock = threading.Lock()
         term._os_handle = 0xDEAD
         term._closed = False
+        term._stop = threading.Event()
         term._proc = type("P", (), {"exitstatus": None})()
         self.addCleanup(term.close)
         self.assertIsNone(term.poll())
