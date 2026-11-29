@@ -441,7 +441,9 @@ class BuildPreflightTest(unittest.TestCase):
             text = proc.stdout + proc.stderr
             self.assertNotEqual(0, proc.returncode, text)
             # Проверен именно разрешённый путь, а не канонический каталог ядра.
-            self.assertIn("каталог: " + str(catalog.resolve()), text)
+            expected = str(catalog.resolve())
+            normalized = text.replace("\\", "/")
+            self.assertIn("каталог: " + expected.replace("\\", "/"), normalized, text[-600:])
             self.assertIn("каталог неполный", text)
             self.assertFalse((out / "CarrierSelector.app").exists())
 

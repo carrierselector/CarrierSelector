@@ -1289,7 +1289,12 @@ class ScrollMechanismTests(unittest.TestCase):
         """Пустая строка не имеет текста: позиция держится ближайшей пустой строкой."""
         self.app._feed("".join("текст вывода\r\n\r\n" for _ in range(80)))
         self.app._render()
-        self.app._scroll_by(40)
+        # Ширина переноса зависит от шрифта платформы: пустая строка ищется
+        # прокруткой, а не фиксированным числом строк.
+        for _ in range(self.app.screen.rows * 3):
+            self.app._scroll_by(1)
+            if self._model_top_text() == "":
+                break
         self.assertEqual(self._model_top_text(), "", "верх — пустая строка")
         self.app._resize_screen(self.app.screen.rows, 12)
         self.app._reanchor()

@@ -226,6 +226,10 @@ class ConPty:
         self._in_write = int(in_write or 0)
         self._out_read = int(out_read or 0)
         self.pid = int(info.dwProcessId)
+        if not hasattr(self, "diagnostics"):
+            self.diagnostics = []
+        self.diagnostics.append(
+            f"handles in_write={self._in_write} out_read={self._out_read} pid={self.pid}")
         # Передача владения: сбой запуска потока не должен оставлять процесс,
         # псевдоконсоль и дескрипторы без владельца.
         reader = writer = None

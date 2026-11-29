@@ -52,15 +52,23 @@ def check(name: str, ok: bool | None, detail: str) -> None:
     print(f"{status:4} {name}: {detail}", flush=True)
 
 
-def tail(proc: subprocess.CompletedProcess, limit: int = 400) -> str:
-    """Хвост вывода процесса: причина отказа должна быть видна в отчёте."""
-    parts = []
-    for stream in (proc.stdout, proc.stderr):
+def tail(proc: subprocess.CompletedProcess, limit: int = 800) -> str:
+    """Хвост потоков процесса: причина отказа должна быть видна в отчёте.
+
+    Потоки печатаются раздельно: склеенный вывод обрезал трассировку ровно
+    там, где начиналась причина.
+    """
+    def text_of(stream) -> str:
         if isinstance(stream, bytes):
             stream = stream.decode("utf-8", "replace")
-        parts.append(stream or "")
-    text = "".join(parts).strip()
-    return text[-limit:].replace("\n", " | ") if text else "вывод пуст"
+        return (stream or "").strip()
+
+    parts = []
+    for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        value = text_of(stream)
+        if value:
+            parts.append(f"{name}: {value[-limit:]}".replace("\n", " | "))
+    return "; ".join(parts) if parts else "вывод пуст"
 
 
 def aggregate(rows: list[dict]) -> int:
@@ -69,6 +77,14 @@ def aggregate(rows: list[dict]) -> int:
 
 
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Запуск с таймаутом; текстовый режим всегда декодирует UTF-8.
+
+    Локаль Windows не содержит кириллицы: вывод программы, читаемый как
+    cp1252, превращался в мусор и проверки меню ложно падали.
+    """
+    if kwargs.get("text") or kwargs.get("universal_newlines"):
+        kwargs.setdefault("encoding", "utf-8")
+        kwargs.setdefault("errors", "replace")
     return subprocess.run(cmd, capture_output=True, timeout=kwargs.pop("timeout", 300), **kwargs)
 
 

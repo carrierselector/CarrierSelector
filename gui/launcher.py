@@ -188,7 +188,18 @@ def bootstrap() -> int:
     return 0
 
 
+def _utf8_pipes() -> None:
+    """Перенаправленный вывод — в UTF-8: кодировка локали не содержит кириллицу."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main(argv=None) -> int:
+    _utf8_pipes()
     args = list(sys.argv[1:] if argv is None else argv)
     if "--bootstrap" in args:
         return bootstrap()
