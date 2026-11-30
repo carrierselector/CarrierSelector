@@ -7,6 +7,14 @@ name: CarrierSelector GUI
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      intent:
+        description: >-
+          release — обязательные тесты, но без macOS arm64: ARM-тесты идут
+          отдельным прогоном (arm-tests.yml), потому что GitHub-hosted
+          arm64-раннер регулярно отменяет выдачу задания по ёмкости.
+        type: string
+        default: ci
   pull_request:
     paths:
       - "gui/**"
@@ -36,91 +44,23 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, macos-15-intel, windows-2022, ubuntu-24.04]
+        # Релизный прогон не ждёт arm64-раннер: ARM-тесты выполняет
+        # отдельный workflow на том же коммите (см. verify-arm ниже).
+        exclude: ${{ fromJSON(inputs.intent == 'release' && '[{"os":"macos-15"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/platform-tests
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install test dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -r python_assets/requirements.txt
-      - name: Fetch verified carrier catalog
-        run: python tools/fetch_catalog.py
-      - name: Select a Python with Tk (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update && sudo apt-get install -y python3-tk xvfb
-          if python -c "import tkinter" 2>/dev/null; then
-            echo "GUI_PY=python" >> "$GITHUB_ENV"
-          else
-            # setup-python в этом случае без _tkinter: берём дистрибутивный python3.
-            sudo apt-get install -y python3-pip
-            /usr/bin/python3 -m pip install --break-system-packages -q \
-              -r python_assets/requirements.txt
-            echo "GUI_PY=/usr/bin/python3" >> "$GITHUB_ENV"
-          fi
-      - name: Check Tk in the interpreter
-        shell: bash
-        run: |
-          "${GUI_PY:-python}" - <<'PY'
-          import sys, tkinter
-          print(f"python {sys.version.split()[0]}, Tk {tkinter.TkVersion}")
-          if tkinter.TkVersion < 8.6:
-              raise SystemExit("нужен Tk не ниже 8.6: без него окно не собрать")
-          PY
-      - name: Check that no test module stopped being discovered
-        shell: bash
-        run: PYTHONPATH=. python tools/check_test_discovery.py
-      - name: Core tests
-        run: python -m unittest discover -s tests -v
-      - name: GUI tests (Linux, виртуальный дисплей)
-        if: runner.os == 'Linux'
-        working-directory: gui
-        run: xvfb-run -a "$GUI_PY" -m unittest discover -s tests -t . -v
-      - name: GUI tests
-        if: runner.os != 'Linux'
-        working-directory: gui
-        run: python -m unittest discover -s tests -t . -v
-      - name: Both themes on this platform
-        working-directory: gui
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a "$GUI_PY" app.py --theme-report | tee themes.json
-          else
-            python app.py --theme-report | tee themes.json
-          fi
-          python - <<'PY'
-          import json
-          text = open("themes.json", encoding="utf-8").read()
-          payload = json.loads(text.split("THEMES ", 1)[1])
-          reports = payload["themes"]
-          assert payload["system"]["source"], payload["system"]
-          assert payload["theme"] in ("dark", "light"), payload
-          assert payload["theme"] == (payload["system"]["theme"] or "light"), payload
-          assert payload["follows_system"] is True, payload
-          assert "auto_theme" not in payload, payload
-          assert {item["theme"] for item in reports} == {"dark", "light"}
-          for item in reports:
-              assert item["contrast"]["text"] >= 4.5, item
-              assert item["contrast"]["dim"] >= 4.5, item
-              assert item["contrast"]["hint"] >= 4.5, item
-              assert item["contrast"]["ansi_min"] >= 4.5, item
-              assert item["contrast"]["scroll_thumb"] >= 3.0, item
-              assert item["widgets"]["text_cursor_width"] >= 1, item
-              assert item["logo"].endswith("-2x.png"), item
-          print("themes OK, system:", payload["system"])
-          PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: themes-${{ matrix.os }}
-          overwrite: true
-          path: gui/themes.json
+          artifact-name: themes-${{ matrix.os }}
 
   package:
     name: Package ${{ matrix.label }}
     needs: tests
+    # Сборка идёт только после успешных тестов этого же прогона. ARM-тесты
+    # в релизном режиме сюда не входят (см. exclude выше), поэтому
+    # ёмкость arm64-раннера не может пропустить упаковку пакетов.
+    if: ${{ needs.tests.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:

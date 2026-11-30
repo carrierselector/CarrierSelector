@@ -15,15 +15,41 @@ concurrency:
 jobs:
   build:
     uses: ./.github/workflows/gui-ci.yml
+    with:
+      # ARM-тесты идут отдельным прогоном на том же коммите: см. verify-arm.
+      intent: release
 
   accept:
     uses: ./.github/workflows/acceptance.yml
+
+  verify-arm:
+    name: Verify ARM tests evidence
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require ARM success or proven capacity cancellation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ github.sha }}
+          ARM_WORKFLOW: arm-tests.yml
+          ARM_WAIT_SECONDS: "1500"
+          ARM_POLL_SECONDS: "30"
+        run: bash .github/scripts/verify-arm-evidence.sh
 
   # Один владелец набора файлов: при ручном запуске — только манифест,
   # при событии тега — ещё и проверенный черновик, но никогда публикация.
   publish:
     name: Prepare assets / draft release
-    needs: [build, accept]
+    needs: [build, accept, verify-arm]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
