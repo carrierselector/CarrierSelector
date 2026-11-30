@@ -24,13 +24,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # Классификатор лежит в репозитории: свежий runner его не содержит.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       # Ждём восстановления пула runner, не расходуя все попытки подряд.
       - name: Wait before retrying transient failures
         run: sleep 900
 
-      # Повторяем только доказанные отмены до выдачи runner. Любой шаг,
-      # который реально выполнялся и упал, остаётся окончательным: такой
-      # повтор маскировал бы дефект сборки.
+      # Повторяем только доказанные отмены до выдачи runner: ноль шагов, нет
+      # runner_id и точная аннотация GitHub о ёмкости. Любой шаг, который
+      # реально выполнялся и упал, остаётся окончательным.
       - name: Recheck the run and classify its failed jobs
         id: classify
         env:
@@ -54,12 +59,25 @@ jobs:
           fi
           jobs_file=$(mktemp)
           gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" > "$jobs_file"
-          verdict=$(python3 .github/scripts/classify-retry.py "$jobs_file")
-          echo "$verdict"
-          case "$verdict" in
-            RETRY*) echo "retry=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "retry=false" >> "$GITHUB_OUTPUT" ;;
+          output=$(python3 .github/scripts/classify-retry.py "$jobs_file")
+          printf '%s\n' "$output"
+          retry=false
+          case "$(printf '%s\n' "$output" | head -n 1)" in
+            RETRY) retry=true ;;
           esac
+          if [ "$retry" = true ]; then
+            while IFS=$'\t' read -r tag check_id name; do
+              [ "$tag" = JOB ] || continue
+              message=$(gh api "repos/$GH_REPO/check-runs/$check_id/annotations" --jq '.[].message' || true)
+              if printf '%s' "$message" | tr '[:upper:]' '[:lower:]' | grep -q 'not acquired by runner of type hosted'; then
+                echo "capacity cancellation confirmed: $name"
+              else
+                echo "no capacity annotation for '$name'; refusing automatic retry"
+                retry=false
+              fi
+            done <<< "$output"
+          fi
+          echo "retry=$retry" >> "$GITHUB_OUTPUT"
 
       - name: Rerun failed jobs on the same commit
         if: steps.classify.outputs.retry == 'true'
