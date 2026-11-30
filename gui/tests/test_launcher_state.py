@@ -93,6 +93,20 @@ class StateChannelTests(unittest.TestCase):
         builtins.input("Нажмите Enter, чтобы вернуться в меню — другой запрос")
         self.assertNotIn("ready", seen["Нажмите Enter, чтобы вернуться в меню — другой запрос"])
 
+    def test_consumption_publishes_phase(self):
+        """После ввода публикуется отдельная фаза приёма без ready."""
+        seen = {}
+
+        def fake_input(prompt=""):
+            return "x"
+
+        self._guarded(fake_input)
+        builtins.input(launcher.MENU_PROMPT)
+        data = self.read()
+        self.assertEqual("consumed", data.get("phase"))
+        self.assertNotIn("ready", data)
+        self.assertEqual(data["gen"], data["consumed"])
+
     def test_consumption_marks_the_exact_prompt(self):
         self._guarded(lambda prompt="": "x")
         builtins.input(launcher.MENU_PROMPT)

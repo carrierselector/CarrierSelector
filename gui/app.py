@@ -2475,32 +2475,45 @@ class App:
     ALLOWED_DIAGNOSTIC_SCRIPTS = ("", "1=t,2=,3=-1")
 
     def _ready_state(self):
-        """Состояние канала: dict(kind, gen, consumed) или None.
+        """Состояние канала.
 
-        None означает «доверять нельзя»: нет файла, чужой токен, идёт
-        защищённая операция или поле испорчено. Любое такое состояние
-        запрещает и шаг сценария, и выход.
+        Возвращает dict(kind, gen, consumed) для подтверждённого приглашения,
+        {} для допустимого промежуточного состояния (строка принята, нового
+        приглашения ещё нет; идёт защищённая операция; неизвестное
+        приглашение) и None для недостоверного канала. None отзывает право.
         """
         try:
             with open(self.state_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError):
             return None
         if not isinstance(data, dict) or data.get("token") != self.state_token:
             return None
         if data.get("critical") is not None:
-            return None  # защищённая операция: ввод не подаём
+            return {}
+        phase = data.get("phase")
+        if phase == "consumed":
+            return {}
+        if phase != "ready":
+            return None
         kind = data.get("ready")
         gen = data.get("gen")
         consumed = data.get("consumed")
         if kind not in ("menu", "pause"):
-            return None
+            return {}  # приглашение не из разрешённых: ждём, но не вводим
         if not isinstance(gen, int) or not isinstance(consumed, int):
             return None
         return {"kind": kind, "gen": gen, "consumed": consumed}
 
     def _snapshot(self):
-        """Один снимок состояния. None — доверять нельзя, право отзывается."""
+        """Один снимок состояния. None — канал недостоверен, право отзывается.
+
+        Пустой dict — законное ожидание (строка принята, меню ещё нет;
+        идёт операция; неизвестное приглашение): ввода не будет, но право
+        сохраняется до следующего подтверждённого приглашения.
+        """
         state = self._ready_state()
         if state is None:
             self._script_revoked = True
@@ -2518,7 +2531,7 @@ class App:
         if getattr(self, "_script_revoked", False):
             return False
         state = self._snapshot()
-        if state is None:
+        if state is None or "kind" not in state:
             return False
         pending = getattr(self, "_pending_gen", 0)
         if state["consumed"] < pending:
@@ -2557,7 +2570,10 @@ class App:
             return None
         state = self._snapshot()
         if state is None:
-            self.diagnostics_note = "состояние CLI недоступно или занято операцией"
+            self.diagnostics_note = "состояние CLI недостоверно"
+            return None
+        if "kind" not in state:
+            self.diagnostics_note = "CLI ещё не подтвердил приглашение"
             return None
         pending = getattr(self, "_pending_gen", 0)
         if state["consumed"] < pending:
@@ -2580,7 +2596,7 @@ class App:
             state = self._snapshot()
             if state is None:
                 return None
-            if state["consumed"] < pause_gen:
+            if "kind" not in state or state["consumed"] < pause_gen:
                 time.sleep(0.05)
                 continue
             if state["kind"] == "menu" and state["gen"] > pause_gen:

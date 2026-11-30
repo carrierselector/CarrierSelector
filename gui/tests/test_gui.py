@@ -595,7 +595,7 @@ class DiagnosticExitTests(unittest.TestCase):
         app._ready_state = lambda: {"kind": "menu", "gen": 6, "consumed": 3}
         self.assertIsNone(app._diagnostic_menu_exit())
 
-    def test_unknown_state_blocks_exit(self):
+    def test_untrusted_channel_blocks_exit(self):
         app = self._app(None)
         self.assertIsNone(app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
@@ -710,6 +710,94 @@ class DiagnosticExitTests(unittest.TestCase):
         app._ready_state = lambda: {"kind": "menu", "gen": 6, "consumed": 5}
         app._script_tick()
         self.assertEqual(2, app.play.call_count)
+
+
+class StateTransitionIntegrationTests(unittest.TestCase):
+    """Реальный писатель launcher и реальный читатель окна: переходы состояний."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = os.path.join(self.temp.name, "state.json")
+        env = mock.patch.dict(os.environ, {
+            launcher.STATE_ENV: self.path,
+            launcher.TOKEN_ENV: "tok",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        saved = (launcher._prompt_gen, launcher._consumed_gen,
+                 launcher._critical_owner, launcher._state_rev)
+        self.addCleanup(self._restore, saved)
+
+    def _restore(self, saved):
+        (launcher._prompt_gen, launcher._consumed_gen,
+         launcher._critical_owner, launcher._state_rev) = saved
+
+    def publish_pause(self, gen=4, consumed=3):
+        launcher._prompt_gen, launcher._consumed_gen = gen, consumed
+        launcher._publish(phase="ready", ready="pause")
+
+    def publish_consumed(self, gen=4):
+        launcher._consumed_gen = gen
+        launcher._publish(phase="consumed")
+
+    def publish_menu(self, gen=5, consumed=4):
+        launcher._prompt_gen, launcher._consumed_gen = gen, consumed
+        launcher._publish(phase="ready", ready="menu")
+
+    def _app(self):
+        app = gui_app.App.__new__(gui_app.App)
+        app.state_path = self.path
+        app.state_token = "tok"
+        app.diagnostic = True
+        app.diagnostic_script = ""
+        app.diagnostics_note = ""
+        app._script_pending = 0
+        app._pending_gen = 3
+        app._script_revoked = False
+        app.session = mock.Mock()
+        app.session.term = mock.Mock()
+        return app
+
+    def test_pause_exit_survives_the_real_completion_transition(self):
+        app = self._app()
+        self.publish_pause()
+        steps = []
+
+        def pump():
+            steps.append(len(steps))
+            if len(steps) == 1:
+                self.publish_consumed()
+            elif len(steps) == 2:
+                self.publish_menu()
+
+        app._pump_once = pump
+        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
+        app.session.send.assert_called_once_with(b"\r")
+        self.assertFalse(app._script_revoked, "нормальный переход не отзывает право")
+
+    def test_driver_waits_through_the_completion_transition(self):
+        app = self._app()
+        app._script_steps = [(0.0, "2"), (0.0, "")]
+        app._script_started = 0
+        app.root = mock.Mock()
+        app.play = mock.Mock()
+        self.publish_pause()
+        app._script_tick()
+        self.assertEqual(1, app.play.call_count, "первая строка уходит в паузу")
+        self.publish_consumed()  # приём без нового приглашения
+        app._script_tick()
+        self.assertEqual(1, app.play.call_count, "вторая строка ждёт приглашения")
+        self.assertEqual([(0.0, "")], app._script_steps)
+        self.publish_menu()
+        app._script_tick()
+        self.assertEqual(2, app.play.call_count)
+
+    def test_malformed_channel_revokes(self):
+        app = self._app()
+        Path(self.path).write_text("{не json", encoding="utf-8")
+        self.assertFalse(app.play_scripted("1"))
+        self.assertTrue(app._script_revoked)
 
 
 class DiagnosticCloseChainTests(unittest.TestCase):

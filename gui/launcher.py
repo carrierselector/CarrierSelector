@@ -75,7 +75,8 @@ def _write_state(name: str | None, *, required: bool = False,
     _publish(required=required, stopped=stopped)
 
 
-def _publish(*, required: bool = False, stopped: bool = False, ready=...) -> None:
+def _publish(*, required: bool = False, stopped: bool = False,
+             ready=..., phase: str | None = None) -> None:
     """Пишет состояние операции. required=True — при неудаче запрещает операцию.
 
     stopped=True — подтверждение окну: меню завершилось, новых операций не будет.
@@ -96,6 +97,8 @@ def _publish(*, required: bool = False, stopped: bool = False, ready=...) -> Non
                "gen": _prompt_gen, "consumed": _consumed_gen}
     if stopped:
         payload["stopped"] = True
+    if phase:
+        payload["phase"] = phase
     if ready is not ...:
         if ready:
             payload["ready"] = ready
@@ -130,7 +133,7 @@ def _guard_input() -> None:
         _prompt_gen += 1
         gen = _prompt_gen
         try:
-            _publish(ready=_prompt_kind(prompt))
+            _publish(ready=_prompt_kind(prompt), phase="ready")
         except StateChannelError:
             pass
         try:
@@ -138,7 +141,7 @@ def _guard_input() -> None:
         finally:
             _consumed_gen = gen
             try:
-                _publish(ready=None)
+                _publish(phase="consumed")
             except StateChannelError:
                 pass
 
