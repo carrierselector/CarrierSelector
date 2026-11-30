@@ -817,6 +817,63 @@ class StateTransitionIntegrationTests(unittest.TestCase):
         self.assertFalse(app.play_scripted("1"))
         self.assertTrue(app._script_revoked)
 
+    def test_real_shutdown_publication_waits_without_revoking(self):
+        app = self._app()
+        launcher._write_state(None, stopped=True)
+        record = json.loads(Path(self.path).read_text(encoding="utf-8"))
+        self.assertIs(record["stopped"], True)
+        self.assertNotIn("phase", record)
+        self.assertEqual({}, app._snapshot())
+        self.assertTrue(app._state_seen)
+        self.assertFalse(app._script_revoked)
+
+    def test_shutdown_completes_only_after_exit_and_processed_marker(self):
+        app = self._app()
+        app.session.poll.return_value = None
+        launcher._write_state(None, stopped=True)
+        for marker_ready in (False, True):
+            app._child_report_ready = marker_ready
+            self.assertEqual(gui_app.SCRIPT_WAIT, app._script_outcome())
+            self.assertFalse(app._script_revoked)
+        app.session.poll.return_value = 0
+        app._child_report_ready = False
+        self.assertEqual(gui_app.SCRIPT_WAIT, app._script_outcome())
+        app._child_report_ready = True
+        self.assertEqual(gui_app.SCRIPT_COMPLETE, app._script_outcome())
+
+    def test_foreign_shutdown_publication_still_revokes(self):
+        app = self._app()
+        with mock.patch.dict(os.environ, {launcher.TOKEN_ENV: "foreign"}):
+            launcher._write_state(None, stopped=True)
+        self.assertIsNone(app._snapshot())
+        self.assertTrue(app._script_revoked)
+
+    def test_shutdown_replay_after_prompt_never_permits_input(self):
+        app = self._app()
+        app.play = mock.Mock()
+        self.publish_menu()
+        self.assertEqual("menu", app._snapshot()["kind"])
+        launcher._write_state(None, stopped=True)
+        # Повтор той же записи не превращается в приглашение.
+        for _ in range(2):
+            self.assertFalse(app.play_scripted("0"))
+            self.assertIsNone(app._diagnostic_menu_exit())
+        app.play.assert_not_called()
+        app.session.send.assert_not_called()
+        self.assertFalse(app._script_revoked)
+
+    def test_shutdown_with_critical_owner_never_permits_input(self):
+        app = self._app()
+        app.play = mock.Mock()
+        launcher._write_state("install", stopped=True)
+        self.assertEqual({}, app._snapshot())
+        self.assertFalse(app.play_scripted("0"))
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.play.assert_not_called()
+        app.session.send.assert_not_called()
+        self.assertEqual("install", launcher._critical_owner)
+        self.assertFalse(app._script_revoked)
+
 
 class DiagnosticCloseChainTests(unittest.TestCase):
     """Настоящая цепочка close -> terminate для неизвестного состояния."""

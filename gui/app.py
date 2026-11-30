@@ -2542,7 +2542,10 @@ class App:
                         "token": self.state_token, "gui": True, "phase": "starting"}
             return {} if data == expected and not getattr(self, "_state_seen", False) else None
         self._state_seen = True
-        if data.get("critical") is not None:
+        # Штатный finally CLI публикует stopped без phase: это ожидание
+        # выхода процесса и отметки в журнале, а не недостоверный канал.
+        # Запись не даёт kind и потому не разрешает никакого ввода.
+        if data.get("stopped") is True or data.get("critical") is not None:
             return {}
         phase = data.get("phase")
         if phase == "consumed":
