@@ -425,7 +425,9 @@ def run_terminal_input(binary: Path, workdir: Path) -> None:
     env.pop("PYTHONIOENCODING", None)  # в реальном окне строка тоже не строгая
     # «ШТЫЕФДД» — семь символов в русской раскладке; владелец стирает их все.
     script = "1=!ШТЫЕФДД,3=!" + "^H" * 7 + ",5=0"
-    cmd = _gui_prefix() + [str(binary), "--after", "8", "--measure", "--script", script]
+    # Запас по времени: шаги сценария идут с задержкой на подтверждение
+    # состояния CLI, а раннер macOS Intel заметно медленнее ARM.
+    cmd = _gui_prefix() + [str(binary), "--after", "20", "--measure", "--script", script]
     try:
         proc = run(cmd, env=env, cwd=str(workdir), timeout=180)
     except Exception as exc:  # noqa: BLE001
@@ -545,7 +547,7 @@ def run_dark_theme(binary: Path, workdir: Path) -> None:
     check("тёмная системная тема", follow_ok,
           f"система {system.get('theme')} ({system.get('source')}), окно {payload.get('theme')}")
     try:
-        proc = run([str(binary)] + override + ["--after", "4", "--measure"],
+        proc = run([str(binary)] + override + ["--after", "8", "--measure"],
                    env=env, cwd=str(workdir), timeout=180)
     except Exception as exc:  # noqa: BLE001
         check("окно сразу тёмное", False, f"замер не запустился: {exc}")
@@ -589,7 +591,7 @@ def run_gui_start(binary: Path, workdir: Path) -> None:
     env = dict(os.environ, CS_CONFIG_DIR=str(workdir / "cfg-gui"),
                PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     prefix = _gui_prefix()
-    cmd = prefix + [str(binary), "--after", "5", "--measure"]
+    cmd = prefix + [str(binary), "--after", "10", "--measure"]
     started = time.time()
     try:
         proc = run(cmd, env=env, cwd=str(workdir), timeout=120)
@@ -613,7 +615,7 @@ def run_menu_repeat(binary: Path, workdir: Path, prefix: list[str]) -> None:
     env = dict(os.environ, CS_CONFIG_DIR=str(workdir / "cfg-menu"),
                PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     script = "1=t,2=,3=-1"
-    cmd = prefix + [str(binary), "--after", "5", "--measure", "--script", script]
+    cmd = prefix + [str(binary), "--after", "12", "--measure", "--script", script]
     try:
         proc = run(cmd, env=env, cwd=str(workdir), timeout=120)
     except Exception as exc:  # noqa: BLE001
@@ -661,7 +663,7 @@ def run_font_sizes(binary: Path, workdir: Path, prefix: list[str]) -> None:
         cfg = workdir / f"cfg-font-{size}"
         env = dict(os.environ, CS_CONFIG_DIR=str(cfg),
                    PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-        cmd = prefix + [str(binary), "--after", "5", "--measure",
+        cmd = prefix + [str(binary), "--after", "12", "--measure",
                         "--font-size", str(size), "--script", "1=t,2=,3=-1"]
         try:
             proc = run(cmd, env=env, cwd=str(workdir), timeout=180)
