@@ -4168,6 +4168,11 @@ class MenuRepeatProcessTests(unittest.TestCase):
         self.assertGreaterEqual(marks["prompts"], 2, "приглашение не повторялось")
         self.assertGreaterEqual(marks["unknown"], 2, "оба ввода не дошли до ядра")
         self.assertGreaterEqual(marks["menu"], 2, "меню не напечаталось повторно")
+        # Счётчики поведения сами по себе не доказывают, что сценарий дошёл до
+        # конца: при отзыве права или страховочном таймере они выглядят так же.
+        self.assertEqual(0, data["steps_left"], "очередь сценария не пуста")
+        self.assertIs(False, data["script_revoked"], "право на ввод отозвано")
+        self.assertEqual("script", data["finish_reason"], "окно закрыл не сценарий")
         for row in data["tail"]:
             self.assertFalse("0. Выход" in row and "Выберите действие:" in row,
                              "перевод строки между меню и приглашением потерян")

@@ -412,6 +412,27 @@ def run_cli(binary: Path, workdir: Path) -> None:
           f"вывод: {tail(proc4)}")
 
 
+def script_completion_problems(payload) -> list[str]:
+    """Чем отчёт диагностического сценария не доказывает его завершение.
+
+    Пустой список — сценарий дошёл до конца: очередь шагов пуста, право не
+    отозвано, окно закрыто по подтверждённому сценарию. Проверка отдельная,
+    чтобы один и тот же набор полей требовали все сценарные проверки, а не
+    только счётчики поведения.
+    """
+    if not isinstance(payload, dict):
+        return ["нет отчёта замеров"]
+    problems = []
+    steps_left = payload.get("steps_left")
+    if steps_left != 0:
+        problems.append(f"шагов осталось {steps_left!r}")
+    if payload.get("script_revoked") is not False:
+        problems.append(f"право отозвано: {payload.get('script_revoked')!r}")
+    if payload.get("finish_reason") != "script":
+        problems.append(f"закрытие {payload.get('finish_reason')!r}")
+    return problems
+
+
 def run_terminal_input(binary: Path, workdir: Path) -> None:
     """Кириллица, стёртая Backspace, и латинская команда в окне приложения.
 
@@ -467,17 +488,14 @@ def run_terminal_input(binary: Path, workdir: Path) -> None:
     # завершился с кодом 0 и не разбирал испорченную строку. Очередь сценария
     # должна быть пуста, право не отозвано, а окно закрыто по факту сценария:
     # иначе «нет ввода» и «ввод не дошёл» выглядели бы одинаково.
+    completion = script_completion_problems(payload)
     ok = (proc.returncode == 0 and payload.get("render_mismatch") is False
           and prompts == 1 and unknown == 0 and done >= 1 and trace == 0
-          and payload.get("steps_left") == 0
-          and payload.get("script_revoked") is False
-          and payload.get("finish_reason") == "script")
+          and not completion)
     check("ввод кириллицы в окне", ok,
           f"код {proc.returncode}, приглашений {prompts}, неизвестных {unknown}, "
           f"CLI завершён {done}, traceback {trace}, "
-          f"шагов осталось {payload.get('steps_left')}, "
-          f"отзыв {payload.get('script_revoked')}, "
-          f"закрытие {payload.get('finish_reason')!r}, "
+          f"завершение {completion or 'подтверждено'}, "
           f"примечание {payload.get('note')!r}")
 
 
@@ -651,16 +669,14 @@ def run_menu_repeat(binary: Path, workdir: Path, prefix: list[str]) -> None:
     # вывод меню означают, что оба ввода и возврат в меню действительно были.
     steps = (int(marks.get("prompts") or 0) >= 2 and int(marks.get("unknown") or 0) >= 2
              and int(marks.get("menu") or 0) >= 2)
-    done = (payload.get("steps_left") == 0
-            and payload.get("script_revoked") is False
-            and payload.get("finish_reason") == "script")
+    completion = script_completion_problems(payload)
     ran = (payload.get("render_mismatch") is False and tail_ok
-           and int(payload.get("widget_rows") or 0) > 0 and steps and done)
+           and int(payload.get("widget_rows") or 0) > 0 and steps and not completion)
     check("повторное меню в журнале", proc.returncode == 0 and ran and not glued,
           f"код {proc.returncode}, виджет совпадает: {payload.get('render_mismatch') is False}, "
           f"строк {payload.get('widget_rows')}, сценарий {marks}, "
-          f"шагов осталось {payload.get('steps_left')}, отзыв {payload.get('script_revoked')}, "
-          f"закрытие {payload.get('finish_reason')!r}, примечание {payload.get('note')!r}, "
+          f"завершение {completion or 'подтверждено'}, "
+          f"примечание {payload.get('note')!r}, "
           f"хвост {len(tail)} строк, склеенные строки: {len(glued)}")
 
 
@@ -695,6 +711,7 @@ def run_font_sizes(binary: Path, workdir: Path, prefix: list[str]) -> None:
             check(f"шрифт {size} pt", False,
                   f"нет замеров (код {proc.returncode}): {text.strip()[-160:]}")
             return
+        completion = script_completion_problems(payload)
         marks = payload.get("marks") or {}
         raw_tail = payload.get("tail")
         tail_ok = (isinstance(raw_tail, list) and bool(raw_tail)
@@ -716,16 +733,12 @@ def run_font_sizes(binary: Path, workdir: Path, prefix: list[str]) -> None:
               and int(marks.get("unknown") or 0) >= 2
               and int(marks.get("menu") or 0) >= 2
               and tail_ok and not glued and saved_ok
-              and payload.get("steps_left") == 0
-              and payload.get("script_revoked") is False
-              and payload.get("finish_reason") == "script")
+              and not completion)
         check(f"шрифт {size} pt: меню и геометрия", ok,
               f"код {proc.returncode}, кегль {payload.get('font_size')}, "
               f"колонок {cols[size]}, строк {payload.get('console_rows')}, "
               f"совпадение {payload.get('render_mismatch') is False}, "
-              f"сценарий {marks}, шагов осталось {payload.get('steps_left')}, "
-              f"отзыв {payload.get('script_revoked')}, "
-              f"закрытие {payload.get('finish_reason')!r}, "
+              f"сценарий {marks}, завершение {completion or 'подтверждено'}, "
               f"примечание {payload.get('note')!r}, "
               f"настройки не изменены: {saved_ok}")
     ordered = all(cols.get(a, 0) > cols.get(b, 0) for a, b in ((8, 11), (11, 22)))
