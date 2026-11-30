@@ -847,6 +847,129 @@ class DiagnosticCloseChainTests(unittest.TestCase):
         self.assertEqual(b"0\r", app.session.terminate.call_args.kwargs.get("menu_exit"))
 
 
+class ScriptFinishRuleTests(unittest.TestCase):
+    """Детерминированное закрытие диагностики: ждать, готово или отказ.
+
+    Проверяется чистая функция исхода и защёлка App._request_finish, поэтому
+    тесты не требуют Tk. Успех возможен только по подтверждённому
+    приглашению или наблюдаемому выходу CLI с обработанной отметкой.
+    """
+
+    MENU = {"kind": "menu", "gen": 3, "consumed": 2}
+    PAUSE = {"kind": "pause", "gen": 4, "consumed": 4}
+
+    def outcome(self, **kwargs):
+        base = dict(steps_left=0, revoked=False, child_exited=False,
+                    child_report_ready=False, state=self.MENU, pending=2)
+        base.update(kwargs)
+        return gui_app.script_outcome(**base)
+
+    def test_wait_until_the_line_is_acknowledged(self):
+        # Очередь принята, но приглашение то же: ввод ещё не обработан.
+        self.assertEqual(gui_app.SCRIPT_WAIT,
+                         self.outcome(state={"kind": "menu", "gen": 2, "consumed": 2}))
+        self.assertEqual(gui_app.SCRIPT_WAIT,
+                         self.outcome(state={"kind": "menu", "gen": 3, "consumed": 1}))
+        self.assertEqual(gui_app.SCRIPT_WAIT, self.outcome(steps_left=1))
+
+    def test_complete_on_newer_prompt_or_acknowledged_pause(self):
+        self.assertEqual(gui_app.SCRIPT_COMPLETE, self.outcome())
+        self.assertEqual(gui_app.SCRIPT_COMPLETE, self.outcome(state=self.PAUSE, pending=3))
+
+    def test_intermediate_and_critical_states_wait(self):
+        self.assertEqual(gui_app.SCRIPT_WAIT, self.outcome(state={}))
+        self.assertEqual(gui_app.SCRIPT_WAIT,
+                         self.outcome(state={"kind": "menu", "gen": 5, "consumed": 5,
+                                             "critical": "install"}, pending=5))
+
+    def test_revoked_is_failure_not_success(self):
+        self.assertEqual(gui_app.SCRIPT_FAILED,
+                         self.outcome(revoked=True, steps_left=2))
+
+    def test_exit_needs_the_processed_marker(self):
+        self.assertEqual(gui_app.SCRIPT_WAIT,
+                         self.outcome(child_exited=True, child_report_ready=False))
+        self.assertEqual(gui_app.SCRIPT_COMPLETE,
+                         self.outcome(child_exited=True, child_report_ready=True))
+
+    # --------------------------------------------------------- защёлка закрытия
+    def _app(self, state, steps=(), revoked=False, alive=True, child_ready=False):
+        app = gui_app.App.__new__(gui_app.App)
+        app._script_steps = list(steps)
+        app._pending_gen = 2
+        app._script_revoked = revoked
+        app._finish_on_script = True
+        app._finish_requested = False
+        app._watchdog_id = "timer-1"
+        app.finish_reason = ""
+        app._child_report_ready = child_ready
+        app.session = mock.Mock()
+        app.session.poll.return_value = None if alive else 0
+        app._snapshot = lambda: state
+        app.play = mock.Mock()
+        app.root = mock.Mock()
+        app.finished = []
+        app._finish_report = lambda: app.finished.append(app.finish_reason)
+        return app
+
+    def test_finish_is_requested_once(self):
+        app = self._app(self.MENU)
+        self.assertTrue(app._request_finish("script"))
+        self.assertFalse(app._request_finish("watchdog"))
+        self.assertEqual(["script"], app.finished)
+        app.root.after_cancel.assert_called_once_with("timer-1")
+
+    def test_no_finish_before_acknowledgement(self):
+        app = self._app({"kind": "menu", "gen": 2, "consumed": 2})
+        app._script_check_end()
+        self.assertEqual([], app.finished)
+        app.root.after.assert_called_once()
+
+    def test_revoked_ends_as_failed_without_input(self):
+        app = self._app(self.MENU, steps=["0"], revoked=True)
+        app._script_check_end()
+        self.assertEqual(["script-failed"], app.finished)
+        app.play.assert_not_called()
+
+    def test_child_exit_waits_for_the_marker_then_finishes(self):
+        app = self._app(self.MENU, alive=False, child_ready=False)
+        app._script_check_end()
+        self.assertEqual([], app.finished)
+        app._child_report_ready = True
+        app._script_check_end()
+        self.assertEqual(["script"], app.finished)
+
+    def test_tick_stops_after_finish_request(self):
+        app = self._app(self.MENU)
+        app._request_finish("script")
+        app.root.after.reset_mock()
+        app._script_tick()
+        app.root.after.assert_not_called()
+
+    def test_watchdog_after_script_reports_once_and_keeps_live_child(self):
+        """Сценарий и страховка вместе: один отчёт, живого CLI не убиваем."""
+        app = self._app(self.MENU)
+        # close() видит недостоверное состояние живого CLI и обязан отказаться.
+        app._ready_state = lambda: None
+        app._snapshot = lambda: None
+        app._script_revoked = True
+        app.hint = mock.Mock()
+        app.pal = {"text": "#000000"}
+        app.config = {}
+        app.persist = False
+        app.diagnostic = True
+        app.diagnostics_note = ""
+        app._stop_confirmed = lambda: False
+        app._remove_own_state = lambda: None
+        app.session.term = mock.Mock()
+        app._finish_report = lambda: (app.finished.append(app.finish_reason), app.close())
+        self.assertTrue(app._request_finish("script"))
+        self.assertFalse(app._request_finish("watchdog"))
+        self.assertEqual(["script"], app.finished)
+        app.session.terminate.assert_not_called()
+        app.root.destroy.assert_not_called()
+
+
 class ApnHelpViewportTests(unittest.TestCase):
     """п.6 в модели экрана: справка 6.5.1 целиком, начало доступно, строки не теряются.
 
@@ -4024,14 +4147,12 @@ class MenuRepeatProcessTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, workdir, True)
         env = dict(os.environ, CS_CONFIG_DIR=str(workdir))
         env.pop("PYTHONPATH", None)
-        # Окно закрывается по таймеру, поэтому запас по времени нужен только
-        # этому прогону: на загруженном раннере шаги 1/2/3 с не успевают
-        # отработать к пятой секунде. Жёсткий бюджет в 5 с проверяет приёмка
-        # собранного приложения (acceptance/accept_zip.py), здесь важнее сам
-        # факт повтора меню, а не задержка.
+        # Окно закрывается по факту сценария (--finish-on-script), а --after
+        # остаётся только верхней границей: иначе на загруженном раннере шаги
+        # 1/2/3 с не успевают к сроку и проверка падает не по существу.
         proc = subprocess.run(
             [sys.executable, "-B", str(Path(GUI) / "app.py"), "--after", "12",
-             "--measure", "--script", "1=t,2=,3=-1"],
+             "--finish-on-script", "--measure", "--script", "1=t,2=,3=-1"],
             capture_output=True, text=True, env=env, timeout=180,
         )
         self.assertEqual(0, proc.returncode, proc.stderr[-600:])

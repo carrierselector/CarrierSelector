@@ -427,7 +427,8 @@ def run_terminal_input(binary: Path, workdir: Path) -> None:
     script = "1=!ШТЫЕФДД,3=!" + "^H" * 7 + ",5=0"
     # Запас по времени: шаги сценария идут с задержкой на подтверждение
     # состояния CLI, а раннер macOS Intel заметно медленнее ARM.
-    cmd = _gui_prefix() + [str(binary), "--after", "20", "--measure", "--script", script]
+    cmd = _gui_prefix() + [str(binary), "--after", "20", "--finish-on-script",
+                           "--measure", "--script", script]
     try:
         proc = run(cmd, env=env, cwd=str(workdir), timeout=180)
     except Exception as exc:  # noqa: BLE001
@@ -463,12 +464,21 @@ def run_terminal_input(binary: Path, workdir: Path) -> None:
               f"в отчёте нет счётчиков: {absent}; marks={marks!r}"[:200])
         return
     # Успех: единственное приглашение, ни одного неизвестного пункта, CLI
-    # завершился с кодом 0 и не разбирал испорченную строку.
+    # завершился с кодом 0 и не разбирал испорченную строку. Очередь сценария
+    # должна быть пуста, право не отозвано, а окно закрыто по факту сценария:
+    # иначе «нет ввода» и «ввод не дошёл» выглядели бы одинаково.
     ok = (proc.returncode == 0 and payload.get("render_mismatch") is False
-          and prompts == 1 and unknown == 0 and done >= 1 and trace == 0)
+          and prompts == 1 and unknown == 0 and done >= 1 and trace == 0
+          and payload.get("steps_left") == 0
+          and payload.get("script_revoked") is False
+          and payload.get("finish_reason") == "script")
     check("ввод кириллицы в окне", ok,
           f"код {proc.returncode}, приглашений {prompts}, неизвестных {unknown}, "
-          f"CLI завершён {done}, traceback {trace}")
+          f"CLI завершён {done}, traceback {trace}, "
+          f"шагов осталось {payload.get('steps_left')}, "
+          f"отзыв {payload.get('script_revoked')}, "
+          f"закрытие {payload.get('finish_reason')!r}, "
+          f"примечание {payload.get('note')!r}")
 
 
 def run_theme_report(binary: Path, workdir: Path) -> None:
@@ -615,7 +625,8 @@ def run_menu_repeat(binary: Path, workdir: Path, prefix: list[str]) -> None:
     env = dict(os.environ, CS_CONFIG_DIR=str(workdir / "cfg-menu"),
                PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     script = "1=t,2=,3=-1"
-    cmd = prefix + [str(binary), "--after", "12", "--measure", "--script", script]
+    cmd = prefix + [str(binary), "--after", "12", "--finish-on-script",
+                    "--measure", "--script", script]
     try:
         proc = run(cmd, env=env, cwd=str(workdir), timeout=120)
     except Exception as exc:  # noqa: BLE001
@@ -640,11 +651,16 @@ def run_menu_repeat(binary: Path, workdir: Path, prefix: list[str]) -> None:
     # вывод меню означают, что оба ввода и возврат в меню действительно были.
     steps = (int(marks.get("prompts") or 0) >= 2 and int(marks.get("unknown") or 0) >= 2
              and int(marks.get("menu") or 0) >= 2)
+    done = (payload.get("steps_left") == 0
+            and payload.get("script_revoked") is False
+            and payload.get("finish_reason") == "script")
     ran = (payload.get("render_mismatch") is False and tail_ok
-           and int(payload.get("widget_rows") or 0) > 0 and steps)
+           and int(payload.get("widget_rows") or 0) > 0 and steps and done)
     check("повторное меню в журнале", proc.returncode == 0 and ran and not glued,
           f"код {proc.returncode}, виджет совпадает: {payload.get('render_mismatch') is False}, "
           f"строк {payload.get('widget_rows')}, сценарий {marks}, "
+          f"шагов осталось {payload.get('steps_left')}, отзыв {payload.get('script_revoked')}, "
+          f"закрытие {payload.get('finish_reason')!r}, примечание {payload.get('note')!r}, "
           f"хвост {len(tail)} строк, склеенные строки: {len(glued)}")
 
 
@@ -663,8 +679,9 @@ def run_font_sizes(binary: Path, workdir: Path, prefix: list[str]) -> None:
         cfg = workdir / f"cfg-font-{size}"
         env = dict(os.environ, CS_CONFIG_DIR=str(cfg),
                    PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-        cmd = prefix + [str(binary), "--after", "12", "--measure",
-                        "--font-size", str(size), "--script", "1=t,2=,3=-1"]
+        cmd = prefix + [str(binary), "--after", "12", "--finish-on-script",
+                        "--measure", "--font-size", str(size),
+                        "--script", "1=t,2=,3=-1"]
         try:
             proc = run(cmd, env=env, cwd=str(workdir), timeout=180)
         except Exception as exc:  # noqa: BLE001
@@ -698,12 +715,19 @@ def run_font_sizes(binary: Path, workdir: Path, prefix: list[str]) -> None:
               and int(marks.get("prompts") or 0) >= 2
               and int(marks.get("unknown") or 0) >= 2
               and int(marks.get("menu") or 0) >= 2
-              and tail_ok and not glued and saved_ok)
+              and tail_ok and not glued and saved_ok
+              and payload.get("steps_left") == 0
+              and payload.get("script_revoked") is False
+              and payload.get("finish_reason") == "script")
         check(f"шрифт {size} pt: меню и геометрия", ok,
               f"код {proc.returncode}, кегль {payload.get('font_size')}, "
               f"колонок {cols[size]}, строк {payload.get('console_rows')}, "
               f"совпадение {payload.get('render_mismatch') is False}, "
-              f"сценарий {marks}, настройки не изменены: {saved_ok}")
+              f"сценарий {marks}, шагов осталось {payload.get('steps_left')}, "
+              f"отзыв {payload.get('script_revoked')}, "
+              f"закрытие {payload.get('finish_reason')!r}, "
+              f"примечание {payload.get('note')!r}, "
+              f"настройки не изменены: {saved_ok}")
     ordered = all(cols.get(a, 0) > cols.get(b, 0) for a, b in ((8, 11), (11, 22)))
     check("шрифт: колонки пересчитаны", ordered,
           f"колонки по кеглю: {cols}")

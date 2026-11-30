@@ -405,6 +405,35 @@ def script_bytes(body: str) -> list[bytes]:
     return out
 
 
+SCRIPT_WAIT = "wait"
+SCRIPT_COMPLETE = "complete"
+SCRIPT_FAILED = "failed"
+
+
+def script_outcome(*, steps_left: int, revoked: bool, child_exited: bool,
+                   child_report_ready: bool, state, pending: int) -> str:
+    """Исход диагностического сценария: ждать, готово или отказ.
+
+    COMPLETE — только подтверждённое приглашение новее последней строки или
+    наблюдаемый выход дочернего CLI с уже обработанной отметкой в журнале.
+    Отзыв права, недостоверный канал и незавершённая очередь — не «готово»:
+    это FAILED, который никогда не выдаётся за успех.
+    """
+    if revoked:
+        return SCRIPT_FAILED
+    if child_exited:
+        return SCRIPT_COMPLETE if child_report_ready else SCRIPT_WAIT
+    if steps_left > 0:
+        return SCRIPT_WAIT
+    if not isinstance(state, dict) or "kind" not in state:
+        return SCRIPT_WAIT  # подтверждения ещё нет: ждём следующий тик
+    if state.get("critical") is not None:
+        return SCRIPT_WAIT  # идёт защищённая операция
+    if state["consumed"] < pending or state["gen"] <= pending:
+        return SCRIPT_WAIT
+    return SCRIPT_COMPLETE
+
+
 def read_version() -> str:
     try:
         with open(REPO_APP, "r", encoding="utf-8") as fh:
@@ -1669,8 +1698,12 @@ class App:
             self._render()
         if not self._child_done and self.session.poll() is not None:
             self._child_done = True
+            self._child_exit_code = self.session.exit_code
             self._feed(f"\n\x1b[2m[процесс завершён, код {self.session.exit_code}]\x1b[0m\n")
             self._render()
+            # Отметка уже в журнале: только теперь отчёт может считать выход
+            # наблюдённым (флаг _child_done ставится до вставки текста).
+            self._child_report_ready = True
 
     def _pump_error(self, exc):
         """Сбой кадра: полная перерисовка на следующем шаге и запись в stderr.
@@ -2250,6 +2283,12 @@ class App:
                 "child_done": journal.count("[процесс завершён, код 0]"),
                 "traceback": journal.count("Traceback"),
             },
+            # Причина отказа диагностики и остаток сценария: без них отчёт
+            # «право отозвано» и «шаги не успели» выглядят одинаково.
+            "note": getattr(self, "diagnostics_note", ""),
+            "steps_left": int(getattr(self, "_script_pending", 0)),
+            "script_revoked": bool(getattr(self, "_script_revoked", False)),
+            "finish_reason": getattr(self, "finish_reason", ""),
         }
 
     def _journal_text(self) -> str:
@@ -2607,15 +2646,16 @@ class App:
 
     def _script_tick(self) -> None:
         """Драйвер сценария: одна строка за раз, каждая — после подтверждения."""
+        if getattr(self, "_finish_requested", False):
+            return
         steps = getattr(self, "_script_steps", [])
         self._script_pending = len(steps)
         if not steps or getattr(self, "_script_revoked", False):
+            self._script_check_end()
             return
         due, what = steps[0]
         if time.time() - getattr(self, "_script_started", 0) < due:
             self.root.after(25, self._script_tick)
-            return
-        if getattr(self, "_script_revoked", False):
             return
         if not self.play_scripted(what):
             self.root.after(50, self._script_tick)
@@ -2623,6 +2663,54 @@ class App:
         steps.pop(0)
         self._script_pending = len(steps)
         self.root.after(50, self._script_tick)
+
+    def _script_outcome(self) -> str:
+        """Исход сценария в текущем состоянии канала."""
+        child = self.session is not None and self.session.poll() is not None
+        state = None if child else self._snapshot()
+        # Флаг отзыва читается ПОСЛЕ снимка: недостоверный канал помечает его.
+        return script_outcome(
+            steps_left=len(getattr(self, "_script_steps", []) or []),
+            revoked=bool(getattr(self, "_script_revoked", False)),
+            child_exited=child,
+            child_report_ready=bool(getattr(self, "_child_report_ready", False)),
+            state=state,
+            pending=getattr(self, "_pending_gen", 0),
+        )
+
+    def _script_check_end(self) -> None:
+        """Ждёт подтверждения или просит общий finish — один раз на процесс."""
+        if not getattr(self, "_finish_on_script", False):
+            return
+        if getattr(self, "_finish_requested", False):
+            return
+        outcome = self._script_outcome()
+        if outcome == SCRIPT_WAIT:
+            self.root.after(50, self._script_tick)
+            return
+        self._request_finish("script" if outcome == SCRIPT_COMPLETE else "script-failed")
+
+    def _request_finish(self, reason: str) -> bool:
+        """Единственная точка закрытия: защёлка до отчёта и остановки.
+
+        Повторные просьбы (таймер-страховка после сценария, второй тик,
+        повторный вызов из защёлки) ничего не делают.
+        """
+        if getattr(self, "_finish_requested", False):
+            return False
+        self._finish_requested = True
+        self.finish_reason = reason
+        watchdog = getattr(self, "_watchdog_id", None)
+        if watchdog is not None:
+            try:
+                self.root.after_cancel(watchdog)
+            except Exception:  # noqa: BLE001 - окно уже закрывается
+                pass
+        self._watchdog_id = None
+        hook = getattr(self, "_finish_report", None)
+        if hook is not None:
+            hook()
+        return True
 
     def _diagnostic_failed(self) -> None:
         """Живой CLI в неизвестном состоянии: закрываться нельзя."""
@@ -2842,6 +2930,8 @@ def main(argv=None) -> int:
                         help="JSON с фактическими цветами обеих тем и выход")
     parser.add_argument("--cpu", action="store_true", help="замер простоя и нагрузки")
     parser.add_argument("--after", type=float, default=None, help="закрыть через N секунд (диагностика)")
+    parser.add_argument("--finish-on-script", action="store_true", dest="finish_on_script",
+                        help="закрыть окно по факту сценария, а не по таймеру (диагностика)")
     parser.add_argument("--dump", default="",
                         help="живой хвост экрана (диагностика)")
     parser.add_argument("--dump-view", default="", dest="dump_view",
@@ -2895,6 +2985,11 @@ def main(argv=None) -> int:
     app.root.after(25, app._script_tick)
 
     def finish():
+        # Один отчёт на процесс владеет защёлка App._request_finish.
+        try:
+            app._pump_once()  # дописать накопленный вывод до замера
+        except Exception:  # noqa: BLE001 - кадр не должен мешать отчёту
+            pass
         if args.diag_widgets:
             print(app.widget_report())
         if args.measure:
@@ -2915,6 +3010,16 @@ def main(argv=None) -> int:
         wall = end[1] - start[1]
         return round(100.0 * (end[0] - start[0]) / wall, 1) if wall else 0.0
 
+    # Детерминированное закрытие: таймер `--after` остаётся верхней границей,
+    # но при `--finish-on-script` окно закрывается по факту сценария. Иначе
+    # на медленном раннере шаги не успевают к сроку и проверка падает не по
+    # существу, а по загрузке машины.
+    app._finish_report = finish
+    app._finish_on_script = bool(args.finish_on_script) and bool(steps)
+    app._finish_requested = False
+    app._watchdog_id = None
+    app.finish_reason = ""
+
     if args.cpu:
         marks = {}
 
@@ -2934,19 +3039,21 @@ def main(argv=None) -> int:
                 "idle_pct": pct(marks.get("idle_start"), marks.get("idle_end")),
                 "busy_pct": pct(marks.get("busy_start"), marks.get("busy_end")),
             }))
-            finish()
+            app._request_finish("cpu")
 
         def phase():
             mark("idle_start")
             app.root.after(3000, after_idle)
 
         app.root.after(2500, phase)
-        app.root.after(20000, finish)
+        app.root.after(20000, lambda: app._request_finish("cpu"))
         app.run()
         return 0
 
     if args.after is not None:
-        app.root.after(int(args.after * 1000), finish)
+        # Страховка: таймер просит тот же общий finish, а не закрывает сам.
+        app._watchdog_id = app.root.after(
+            int(args.after * 1000), lambda: app._request_finish("watchdog"))
     app.run()
     return 0
 
