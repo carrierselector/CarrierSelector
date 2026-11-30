@@ -84,6 +84,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # ARM-тесты идут в том же job, что собирает ARM-пакет: одна выдача
+      # macos-15 вместо трёх (тесты, пакет, приёмка). GitHub-hosted arm64
+      # регулярно отменяет выдачу по ёмкости, поэтому число выдач — риск.
+      - uses: ./.github/actions/platform-tests
+        if: matrix.label == 'macOS-ARM64'
+        with:
+          artifact-name: themes-macos-15-arm
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -244,11 +251,64 @@ jobs:
           PY
         env:
           ARTIFACT: ${{ matrix.artifact }}
+      # Приёмка ARM-дистрибутива выполняется здесь же: отдельный job в
+      # acceptance.yml потребовал бы вторую выдачу macos-15 и повторную
+      # сборку того же бандла.
+      - name: Package the user ZIP (macOS ARM64)
+        if: matrix.label == 'macOS-ARM64'
+        working-directory: gui
+        shell: bash
+        run: |
+          set -euo pipefail
+          python packaging/make_zip.py dist/CarrierSelector.app \
+            --label "macOS Apple Silicon" --kind mac --out out
+          ls -l out
+      - name: Check the ZIP carries no development materials (macOS ARM64)
+        if: matrix.label == 'macOS-ARM64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(ls gui/out/*.zip | head -1)
+          python - "$archive" <<'PY'
+          import sys
+          import zipfile
+
+          service_dirs = ("_preview/", "release/", "reviews/", "packaging/",
+                          "acceptance/", "tests/", "ci/")
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              names = archive.namelist()
+          bad = [name for name in names if any(part in name for part in service_dirs)]
+          if bad:
+              print("в архиве служебные каталоги:", bad[:5])
+              sys.exit(1)
+          print(f"служебных каталогов нет: {len(names)} записей")
+          PY
+      - name: Accept the extracted distribution (macOS ARM64)
+        if: matrix.label == 'macOS-ARM64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(ls gui/out/*.zip | head -1)
+          args=(--expect full --json report-macOS-Apple-Silicon.json)
+          if [ -f catalog-manifest.json ]; then
+            args+=(--manifest catalog-manifest.json)
+          fi
+          python acceptance/accept_zip.py "$archive" "${args[@]}" | tee acceptance.log
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           overwrite: true
           path: gui/${{ matrix.artifact }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: matrix.label == 'macOS-ARM64'
+        with:
+          name: CarrierSelector-zip-macOS-Apple-Silicon
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            report-macOS-Apple-Silicon.json
+            acceptance.log
+            gui/out/*.zip
 
   # Что CI не проверяет и требует ручного прогона:
   # - нотаризация и Developer ID (нужен сертификат);
