@@ -250,11 +250,30 @@ class FakePhone:
         if target is not None:
             self.pending[selector] = target.system  # built-in profile after the reboot
 
+    def _device_now(self) -> datetime:
+        """Simulated device clock: strictly increasing on a coarse host clock.
+
+        Windows CPython 3.12 exposes ``datetime.now()`` with the system timer
+        granularity (about 15.6 ms), so two mock events can share a timestamp.
+        The application compares device times strictly: a deletion record must
+        be newer than the newest record received before the send, otherwise it
+        is treated as a buffered record.  Equal stamps would therefore make a
+        real deletion look buffered and turn a confirmed reset into result 3.
+        The fixture keeps its own monotonic device clock so the scenario does
+        not depend on the host clock resolution.
+        """
+        previous = getattr(self, "_last_stamp", None)
+        stamp = datetime.now()
+        if previous is not None and stamp <= previous:
+            stamp = previous + timedelta(microseconds=1)
+        self._last_stamp = stamp
+        return stamp
+
     def _log(self, message: str, age: float | None = None) -> None:
         if self.log_mode == "ok":
             offset = self.log_age if age is None else age
             self.log_lines.append(message)
-            self.log_times.append(datetime.now() + timedelta(seconds=offset))
+            self.log_times.append(self._device_now() + timedelta(seconds=offset))
 
     def os_trace(self, lockdown):
         phone = self
@@ -279,12 +298,12 @@ class FakePhone:
                 # and the reset would (correctly) never signal readiness.
                 # The stream itself is live: its own marker is always "now".
                 yield SimpleNamespace(message=f"os_trace: stream opened for pid {pid}",
-                                      timestamp=datetime.now())
+                                      timestamp=phone._device_now())
                 while True:
                     while position < len(phone.log_lines):
                         position += 1
                         stamp = (phone.log_times[position - 1] if position <= len(phone.log_times)
-                                 else datetime.now())
+                                 else phone._device_now())
                         yield SimpleNamespace(message=phone.log_lines[position - 1], timestamp=stamp)
                     await asyncio.sleep(0.002)
 

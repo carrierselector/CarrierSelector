@@ -55,6 +55,34 @@ jobs:
           fi
           python tools/check_test_discovery.py
 
+      # Загрузка артефакта требует доступа к репозиторию, поэтому имя
+      # упавшего теста дублируется в аннотацию check-run: она читается через
+      # открытый API и не теряется, когда журнал скачать нельзя.
+      - name: Report failing tests as annotations
+        if: failure()
+        shell: bash
+        run: |
+          log=test-results.log
+          [ -f "$log" ] || exit 0
+          grep -E '^(FAIL|ERROR): ' "$log" > failing-tests.log || true
+          if [ ! -s failing-tests.log ]; then
+            echo "::error title=Tests failed::No FAIL/ERROR line in test-results.log (a failing discovery check prints no unittest line); inspect the artifact."
+            exit 0
+          fi
+          # Workflow-command data must escape %, CR and LF (the Windows log is
+          # CRLF, and a subtest id may contain a percent sign).
+          head -10 failing-tests.log | while IFS= read -r line; do
+            line=${line//'%'/'%25'}
+            line=${line//$'\r'/'%0D'}
+            printf '::error title=Test failure::%s\n' "$line"
+          done
+          {
+            echo "### Failing tests"
+            echo '```'
+            cat failing-tests.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload test and dependency logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -63,4 +91,5 @@ jobs:
           path: |
             dependency-versions.log
             test-results.log
+            failing-tests.log
           if-no-files-found: warn

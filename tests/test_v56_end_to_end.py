@@ -1493,3 +1493,28 @@ class V651Fixes(unittest.TestCase):
             self.assertIn("Обновите iOS до 26.6", str(ctx.exception))
         for version in ("26.6", "26.7.3", "27.2.1", None):
             carrier_app.require_supported_ios({"version": version})
+
+
+class FakePhoneDeviceClockTests(unittest.TestCase):
+    """The fixture must not depend on the host clock resolution.
+
+    Windows CPython 3.12 exposes ``datetime.now()`` with the system timer
+    granularity, so two simulated events could share a timestamp and a real
+    deletion after the send would look like a buffered record.
+    """
+
+    def test_event_times_stay_strictly_increasing_on_a_coarse_clock(self):
+        from tests import fake_phone
+
+        class Coarse(fake_phone.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 30, 23, 0, 0, 0)
+
+        with mock.patch.object(fake_phone, "datetime", Coarse):
+            phone = FakePhone(product="iPhone16,1", hardware="D83AP", sims=[])
+            phone._log("first")
+            phone._log("second")
+            phone._log("buffered", age=-60)
+        self.assertGreater(phone.log_times[1], phone.log_times[0])
+        self.assertLess(phone.log_times[2], phone.log_times[1])
