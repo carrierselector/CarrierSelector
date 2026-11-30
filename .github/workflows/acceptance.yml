@@ -159,6 +159,8 @@ jobs:
         if: always()
         with:
           name: CarrierSelector-zip-${{ matrix.label }}
+          # При повторе того же job заменяется его собственный набор файлов.
+          overwrite: true
           path: |
             report-${{ matrix.label }}.json
             acceptance.log

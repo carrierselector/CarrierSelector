@@ -115,6 +115,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: themes-${{ matrix.os }}
+          overwrite: true
           path: gui/themes.json
 
   package:
@@ -306,6 +307,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
+          overwrite: true
           path: gui/${{ matrix.artifact }}.tar.gz
 
   # Что CI не проверяет и требует ручного прогона:

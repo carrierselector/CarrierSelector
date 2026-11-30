@@ -1,80 +1,57 @@
-# Полный прогон: тесты и сборка четырёх платформ, приёмка пользовательских ZIP
-# и общий файл SHA256SUMS.txt. Запускается вручную; публикация релиза
-# выполняется владельцем отдельно.
 name: CarrierSelector release
 
 on:
   workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
 
 concurrency:
-  group: release-${{ github.run_id }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    # Тесты и сборка четырёх платформ — тот же workflow, без дублирования шагов.
     uses: ./.github/workflows/gui-ci.yml
 
   accept:
-    # Приёмка пользовательских ZIP: распаковка, подпись, SHA256.txt, каталог,
-    # зависимости, CLI, обе темы и окно на каждой из четырёх платформ.
     uses: ./.github/workflows/acceptance.yml
 
-  checksums:
-    name: SHA256SUMS.txt
+  # Один владелец набора файлов: при ручном запуске — только манифест,
+  # при событии тега — ещё и проверенный черновик, но никогда публикация.
+  publish:
+    name: Prepare assets / draft release
     needs: [build, accept]
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          pattern: CarrierSelector-*
-          merge-multiple: true
-      - name: Checksums
-        run: |
-          set -euo pipefail
-          cd artifacts
-          ls -l
-          # Пользовательские ZIP лежат в gui/out/, компактные tar.gz — в
-          # корне. В релиз уходят только четыре ZIP и этот манифест, поэтому
-          # строки манифеста — ровно имена скачанных файлов без папок: иначе
-          # `sha256sum -c SHA256SUMS.txt` у пользователя не находит файлы.
-          mapfile -t zips < <(find . -type f -name '*.zip' | sort)
-          mapfile -t tars < <(find . -type f -name '*.tar.gz' | sort)
-          echo "ZIP: ${#zips[@]}, tar.gz: ${#tars[@]}"
-          if [ "${#zips[@]}" -ne 4 ] || [ "${#tars[@]}" -ne 4 ]; then
-            echo "ожидалось 4 ZIP и 4 tar.gz, получено ${#zips[@]} и ${#tars[@]}"
-            exit 1
-          fi
-          rm -rf publish && mkdir publish
-          for zip in "${zips[@]}"; do
-            cp "$zip" "publish/$(basename "$zip")"
-          done
-          ( cd publish && sha256sum -- *.zip > SHA256SUMS.txt )
-          lines=$(wc -l < publish/SHA256SUMS.txt)
-          echo "строк в манифесте: $lines"
-          cat publish/SHA256SUMS.txt
-          if [ "$lines" -ne 4 ]; then
-            echo "в манифесте должно быть ровно 4 строки пользовательских ZIP, получено $lines"
-            exit 1
-          fi
-          # Имена в манифесте обязаны совпадать с тем, что пользователь скачает
-          # из релиза: только базовое имя ZIP, без каталогов и префиксов.
-          if grep -vE '^[0-9a-f]{64}  CarrierSelector-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9-]+\.zip$' publish/SHA256SUMS.txt; then
-            echo "в манифесте есть строка с неожиданным путём или именем"
-            exit 1
-          fi
-      # Справочный вывод: жёсткие ссылки уже проверены гейтом в gui-ci.yml.
-      - name: Print hardlink counts (informational)
-        run: |
-          set -euo pipefail
-          cd artifacts
-          shopt -s nullglob
-          for archive in ./*.tar.gz; do
-            count=$(tar -tvzf "$archive" | grep -c " link to " || true)
-            echo "== $archive: жёстких ссылок $count"
-          done
+          pattern: CarrierSelector-zip-*
+      - name: Prepare and verify four user ZIPs
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: bash .github/scripts/prepare-release.sh artifacts dist
       - uses: actions/upload-artifact@v4
         with:
           name: release-checksums
-          path: artifacts/publish/SHA256SUMS.txt
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+      - name: Create or update draft and verify uploaded bytes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: bash .github/scripts/draft-release.sh dist verify
