@@ -4024,10 +4024,15 @@ class MenuRepeatProcessTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, workdir, True)
         env = dict(os.environ, CS_CONFIG_DIR=str(workdir))
         env.pop("PYTHONPATH", None)
+        # Окно закрывается по таймеру, поэтому запас по времени нужен только
+        # этому прогону: на загруженном раннере шаги 1/2/3 с не успевают
+        # отработать к пятой секунде. Жёсткий бюджет в 5 с проверяет приёмка
+        # собранного приложения (acceptance/accept_zip.py), здесь важнее сам
+        # факт повтора меню, а не задержка.
         proc = subprocess.run(
-            [sys.executable, "-B", str(Path(GUI) / "app.py"), "--after", "5",
+            [sys.executable, "-B", str(Path(GUI) / "app.py"), "--after", "12",
              "--measure", "--script", "1=t,2=,3=-1"],
-            capture_output=True, text=True, env=env, timeout=120,
+            capture_output=True, text=True, env=env, timeout=180,
         )
         self.assertEqual(0, proc.returncode, proc.stderr[-600:])
         self.assertIn("MEASURE ", proc.stdout, proc.stderr[-600:])
