@@ -46,15 +46,36 @@ def _request_shutdown(signum, frame):  # noqa: ARG001 - нужен обрабо�
 
 
 _state_rev = 0
+_prompt_gen = 0
+_consumed_gen = 0
+_critical_owner: str | None = None
+MENU_PROMPT = "Выберите действие:"
+PAUSE_PROMPT = "Нажмите Enter, чтобы вернуться в меню..."
 
 
-def _prompt_kind(prompt: str) -> str:
-    """Вид приглашения: пауза после действия или основное меню."""
-    return "pause" if "Нажмите Enter" in (prompt or "") else "menu"
+def _prompt_kind(prompt: str) -> str | None:
+    """Вид приглашения строго по двум известным. Остальные — неизвестны.
+
+    Неизвестное приглашение публикуется без ready: окно не получает права
+    ни на выход, ни на следующий шаг сценария.
+    """
+    text = (prompt or "").strip()
+    if text == MENU_PROMPT:
+        return "menu"
+    if text.startswith(PAUSE_PROMPT.rstrip(".")):
+        return "pause"
+    return None
 
 
 def _write_state(name: str | None, *, required: bool = False,
-                 stopped: bool = False, ready: str | None = None) -> None:
+                 stopped: bool = False) -> None:
+    """Публикует состояние операции и делает name её владельцем."""
+    global _critical_owner
+    _critical_owner = name
+    _publish(required=required, stopped=stopped)
+
+
+def _publish(*, required: bool = False, stopped: bool = False, ready=...) -> None:
     """Пишет состояние операции. required=True — при неудаче запрещает операцию.
 
     stopped=True — подтверждение окну: меню завершилось, новых операций не будет.
@@ -70,12 +91,14 @@ def _write_state(name: str | None, *, required: bool = False,
         return
     global _state_rev
     _state_rev += 1
-    payload = {"critical": name, "pid": os.getpid(),
-               "token": os.environ.get(TOKEN_ENV, ""), "rev": _state_rev}
+    payload = {"critical": _critical_owner, "pid": os.getpid(),
+               "token": os.environ.get(TOKEN_ENV, ""), "rev": _state_rev,
+               "gen": _prompt_gen, "consumed": _consumed_gen}
     if stopped:
         payload["stopped"] = True
-    if ready is not None:
-        payload["ready"] = ready
+    if ready is not ...:
+        if ready:
+            payload["ready"] = ready
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -99,19 +122,23 @@ def _guard_input() -> None:
     original = builtins.input
 
     def guarded(prompt=""):
+        global _prompt_gen, _consumed_gen
         if _shutdown_requested:
             raise EOFError
-        # Подтверждение окну, что CLI действительно ждёт ввод на этом
-        # приглашении; после возврата строки rev увеличится и отметит приём.
+        # Поколение приглашения и отметка о приёме строки: окно отличает
+        # новое ожидание от прежнего и видит, что именно эта строка принята.
+        _prompt_gen += 1
+        gen = _prompt_gen
         try:
-            _write_state(None, ready=_prompt_kind(prompt))
+            _publish(ready=_prompt_kind(prompt))
         except StateChannelError:
             pass
         try:
             return original(prompt)
         finally:
+            _consumed_gen = gen
             try:
-                _write_state(None)
+                _publish(ready=None)
             except StateChannelError:
                 pass
 

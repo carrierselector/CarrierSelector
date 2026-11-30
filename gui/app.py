@@ -2475,30 +2475,63 @@ class App:
     ALLOWED_DIAGNOSTIC_SCRIPTS = ("", "1=t,2=,3=-1")
 
     def _ready_state(self):
-        """Приглашение, на котором CLI ждёт ввод: (вид, rev) или (None, 0).
+        """Состояние канала: dict(kind, gen, consumed) или None.
 
-        Это подтверждение самого процесса, а не догадка по выводу: CLI пишет
-        его перед каждым input() и увеличивает rev после возврата строки.
+        None означает «доверять нельзя»: нет файла, чужой токен, идёт
+        защищённая операция или поле испорчено. Любое такое состояние
+        запрещает и шаг сценария, и выход.
         """
         try:
             with open(self.state_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
-            return None, 0
+            return None
         if not isinstance(data, dict) or data.get("token") != self.state_token:
-            return None, 0
+            return None
+        if data.get("critical") is not None:
+            return None  # защищённая операция: ввод не подаём
         kind = data.get("ready")
-        rev = data.get("rev")
-        if kind not in ("menu", "pause") or not isinstance(rev, int):
-            return None, 0
-        return kind, rev
+        gen = data.get("gen")
+        consumed = data.get("consumed")
+        if kind not in ("menu", "pause"):
+            return None
+        if not isinstance(gen, int) or not isinstance(consumed, int):
+            return None
+        return {"kind": kind, "gen": gen, "consumed": consumed}
+
+    def _can_send_script(self) -> bool:
+        """Разрешён ли следующий шаг: предыдущая строка принята, приглашение новое."""
+        if getattr(self, "_script_revoked", False):
+            return False
+        state = self._ready_state()
+        if state is None:
+            # Неизвестное состояние навсегда отзывает право на ввод.
+            self._script_revoked = True
+            return False
+        pending = getattr(self, "_pending_gen", 0)
+        if state["consumed"] < pending or state["gen"] <= pending:
+            return False
+        return True
+
+    def play_scripted(self, what):
+        """Шаг сценария. Отправляет только при подтверждённой очереди.
+
+        Возвращает True, если строка отправлена. Право на следующий шаг
+        даёт только принятая предыдущая строка и новое приглашение.
+        """
+        if not self._can_send_script():
+            return False
+        state = self._ready_state()
+        self._pending_gen = state["gen"]
+        self.play(what)
+        return True
 
     def _diagnostic_menu_exit(self):
         """Команда выхода, подтверждённая состоянием CLI.
 
-        Возвращает байты команды или None. Право на выход даёт только
-        приглашение, о котором сообщил сам CLI после последней команды
-        сценария; прирост вывода подтверждением не считается.
+        Право даёт только меню, о котором сообщил сам CLI, при условии что
+        все команды сценария приняты (consumed не меньше поколения отправки)
+        и новая очередь не появилась.
         """
         if self.session is None or getattr(self.session, "term", None) is None:
             return None
@@ -2509,40 +2542,36 @@ class App:
         if getattr(self, "_script_pending", 0) > 0:
             self.diagnostics_note = "ввод по сценарию ещё не отработан"
             return None
-        mark = getattr(self, "_last_script_rev", 0)
-        kind, rev = self._ready_state()
-        if kind == "menu" and rev > mark:
-            return b"0\r"
-        if kind == "pause" and rev > mark:
-            # Пауза закрывается пустой строкой; выход подаётся только после
-            # нового подтверждения меню, а не по приросту вывода.
-            self.session.send(b"\r")
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                try:
-                    self._pump_once()
-                except Exception:  # noqa: BLE001 - кадр не должен мешать выходу
-                    pass
-                kind, rev2 = self._ready_state()
-                if kind == "menu" and rev2 > rev:
-                    return b"0\r"
-                time.sleep(0.05)
-            self.diagnostics_note = "CLI не подтвердил меню после выхода из паузы"
+        state = self._ready_state()
+        pending = getattr(self, "_pending_gen", 0)
+        if state is None:
+            self.diagnostics_note = "состояние CLI недоступно или занято операцией"
             return None
-        self.diagnostics_note = "CLI не подтвердил готовность меню"
-        return None
+        if state["consumed"] < pending:
+            self.diagnostics_note = "последняя команда сценария не принята CLI"
+            return None
+        if state["kind"] != "menu" or state["gen"] <= pending:
+            self.diagnostics_note = "CLI не подтвердил готовность меню"
+            return None
+        return b"0\r"
 
-    def play_scripted(self, what) -> None:
-        """Отправка шага сценария с отметкой состояния на момент отправки.
-
-        Единая точка для окна и тестов: отметка rev берётся у самого CLI,
-        поэтому выход не попадёт в ещё не принятую команду.
-        """
-        self._script_pending = max(0, getattr(self, "_script_pending", 1) - 1)
-        kind, rev = self._ready_state()
-        if kind:
-            self._last_script_rev = rev
-        self.play(what)
+    def _script_tick(self) -> None:
+        """Драйвер сценария: одна строка за раз, каждая — после подтверждения."""
+        steps = getattr(self, "_script_steps", [])
+        self._script_pending = len(steps)
+        if not steps or getattr(self, "_script_revoked", False):
+            return
+        due, what = steps[0]
+        if time.time() - getattr(self, "_script_started", 0) < due:
+            self.root.after(25, self._script_tick)
+            return
+        if not self._can_send_script():
+            self.root.after(50, self._script_tick)
+            return
+        steps.pop(0)
+        self._script_pending = len(steps)
+        self.play_scripted(what)
+        self.root.after(50, self._script_tick)
 
     def _diagnostic_failed(self) -> None:
         """Живой CLI в неизвестном состоянии: закрываться нельзя."""
@@ -2805,9 +2834,14 @@ def main(argv=None) -> int:
     # ничего не подаёт.
     app.diagnostic_script = args.script.strip()
 
+    app._script_steps = []
     for step in steps:
         when, _, what = step.partition("=")
-        app.root.after(int(float(when) * 1000), app.play_scripted, what)
+        app._script_steps.append((float(when), what))
+    app._script_started = time.time()
+    app._script_revoked = False
+    app._pending_gen = 0
+    app.root.after(25, app._script_tick)
 
     def finish():
         if args.diag_widgets:

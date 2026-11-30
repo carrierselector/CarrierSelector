@@ -546,86 +546,104 @@ class MenuParityTests(unittest.TestCase):
 
 
 class DiagnosticExitTests(unittest.TestCase):
-    """Выход только по подтверждению состояния, а не по выводу."""
+    """Выход и шаги сценария — только по подтверждению самого CLI."""
 
-    def _app(self, ready, rev=5, script=""):
+    def _app(self, state, script="", pending=0):
         app = gui_app.App.__new__(gui_app.App)
         app.offset = 0
         app.diagnostic = True
         app.diagnostic_script = script
         app.diagnostics_note = ""
-        app._script_pending = 0
-        app._last_script_rev = 4
-        app._ready_state = lambda: (ready, rev)
+        app._script_pending = pending
+        app._pending_gen = 0
+        app._script_revoked = False
+        app._script_steps = []
+        app._ready_state = lambda: state
         app._pump_once = lambda: None
         app.session = mock.Mock()
         app.session.term = mock.Mock()
+        app.play = mock.Mock()
         return app
 
     def test_menu_confirmation_gives_exit_choice(self):
-        app = self._app("menu")
+        app = self._app({"kind": "menu", "gen": 5, "consumed": 5})
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
-        app.session.send.assert_not_called()
 
-    def test_stale_revision_is_not_enough(self):
-        """Прежнее приглашение с тем же rev не считается подтверждением."""
-        app = self._app("menu", rev=4)
+    def test_unconsumed_command_blocks_exit(self):
+        """Строка отправлена в поколение 7, но ещё не принята."""
+        app = self._app({"kind": "menu", "gen": 8, "consumed": 6})
+        app._pending_gen = 7
         self.assertIsNone(app._diagnostic_menu_exit())
-        app.session.send.assert_not_called()
-        self.assertIn("не подтвердил", app.diagnostics_note)
+        self.assertIn("не принята", app.diagnostics_note)
 
-    def test_output_growth_alone_is_not_confirmation(self):
-        """Прирост вывода без смены состояния не даёт права на выход."""
-        app = self._app("menu", rev=4)
-        app.session.bytes_read = 10_000
+    def test_previously_queued_line_cannot_satisfy_exit(self):
+        """Интерливинг Codex: пока строка не принята, следующая не уходит."""
+        # Пустая строка отправлена в поколение 3 (пауза) и ещё не принята.
+        app = self._app({"kind": "pause", "gen": 3, "consumed": 2})
+        app._pending_gen = 2
+        self.assertTrue(app.play_scripted(""))
+        self.assertEqual(3, app._pending_gen)
+        # Меню уже появилось, но строка не принята: ни шаг, ни выход.
+        app._ready_state = lambda: {"kind": "menu", "gen": 4, "consumed": 2}
+        self.assertFalse(app.play_scripted("-1"))
         self.assertIsNone(app._diagnostic_menu_exit())
-        app.session.send.assert_not_called()
-
-    def test_pause_waits_for_new_menu_confirmation(self):
-        app = self._app("pause", rev=6)
-        answers = [("pause", 6), ("menu", 7)]
-
-        def ready_state():
-            return answers.pop(0) if answers else ("menu", 7)
-
-        app._ready_state = ready_state
-        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
-        app.session.send.assert_called_once_with(b"\r")
-
-    def test_pause_without_menu_confirmation_sends_nothing_more(self):
-        app = self._app("pause", rev=6)
-        app._ready_state = lambda: ("pause", 6)
+        # Строка принята: появляется новое меню, теперь -1 можно отправить.
+        app._ready_state = lambda: {"kind": "menu", "gen": 5, "consumed": 3}
+        self.assertTrue(app.play_scripted("-1"))
+        self.assertEqual(5, app._pending_gen)
+        # Но выход подождёт приёма уже этой строки.
+        app._ready_state = lambda: {"kind": "menu", "gen": 6, "consumed": 3}
         self.assertIsNone(app._diagnostic_menu_exit())
-        app.session.send.assert_called_once_with(b"\r")
-        self.assertIn("паузы", app.diagnostics_note)
+
+    def test_unknown_or_busy_state_blocks_exit(self):
+        for state in (None, {"kind": "pause", "gen": 4, "consumed": 4}):
+            with self.subTest(state=state):
+                app = self._app(state)
+                self.assertIsNone(app._diagnostic_menu_exit())
+                app.session.send.assert_not_called()
+
+    def test_send_requires_accepted_previous_line(self):
+        app = self._app({"kind": "menu", "gen": 5, "consumed": 4})
+        app._pending_gen = 4
+        self.assertTrue(app.play_scripted("1"))
+        self.assertEqual(5, app._pending_gen)
+        app.play.assert_called_once_with("1")
+        # Следующая строка без подтверждения не отправляется.
+        self.assertFalse(app.play_scripted("2"))
+        self.assertEqual(1, app.play.call_count)
+
+    def test_unknown_state_revokes_permission(self):
+        app = self._app(None)
+        self.assertFalse(app.play_scripted("1"))
+        self.assertTrue(app._script_revoked)
+        app._ready_state = lambda: {"kind": "menu", "gen": 9, "consumed": 9}
+        self.assertFalse(app.play_scripted("1"), "право не возвращается само")
 
     def test_foreign_script_is_outside_the_boundary(self):
-        app = self._app("menu", script="1=r,2=r")
+        app = self._app({"kind": "menu", "gen": 5, "consumed": 5}, script="1=r")
         self.assertIsNone(app._diagnostic_menu_exit())
-        app.session.send.assert_not_called()
         self.assertIn("вне разрешённого", app.diagnostics_note)
 
-    def test_pending_script_blocks_exit_injection(self):
-        app = self._app("menu")
-        app._script_pending = 2
+    def test_pending_steps_block_exit(self):
+        app = self._app({"kind": "menu", "gen": 5, "consumed": 5}, pending=2)
         self.assertIsNone(app._diagnostic_menu_exit())
-        app.session.send.assert_not_called()
 
-    def test_real_helper_records_revision_before_sending(self):
-        """P3: проверяется production helper, а не его копия в тесте."""
-        app = self._app("menu", rev=9)
-        app._script_pending = 1
-        app.play = mock.Mock()
-        app.play_scripted("1=t")
-        app.play.assert_called_once_with("1=t")
-        self.assertEqual(9, app._last_script_rev)
-        self.assertEqual(0, app._script_pending)
+    def test_driver_sends_one_step_at_a_time(self):
+        app = self._app({"kind": "menu", "gen": 5, "consumed": 4})
+        app._script_steps = [(0.0, "1"), (0.0, "2")]
+        app._script_started = 0
+        app.root = mock.Mock()
+        app._script_tick()
+        self.assertEqual(1, app.play.call_count)
+        app._ready_state = lambda: {"kind": "menu", "gen": 6, "consumed": 5}
+        app._script_tick()
+        self.assertEqual(2, app.play.call_count)
 
 
 class DiagnosticCloseChainTests(unittest.TestCase):
     """Настоящая цепочка close -> terminate для неизвестного состояния."""
 
-    def _app(self, ready, alive=True):
+    def _app(self, state, alive=True):
         app = gui_app.App.__new__(gui_app.App)
         app.offset = 0
         app.diagnostic = True
@@ -636,8 +654,8 @@ class DiagnosticCloseChainTests(unittest.TestCase):
         app.hint = mock.Mock()
         app.pal = {"text": "#000000"}
         app._script_pending = 0
-        app._last_script_rev = 0
-        app._ready_state = lambda: ready
+        app._pending_gen = 0
+        app._ready_state = lambda: state
         app._pump_once = lambda: None
         app._stop_confirmed = lambda: False
         app._remove_own_state = lambda: None
@@ -650,7 +668,7 @@ class DiagnosticCloseChainTests(unittest.TestCase):
         return app
 
     def test_unknown_state_keeps_session_and_window(self):
-        app = self._app((None, 0))
+        app = self._app(None)
         app.close()
         app.session.terminate.assert_not_called()
         app.session.send.assert_not_called()
@@ -658,12 +676,12 @@ class DiagnosticCloseChainTests(unittest.TestCase):
         self.assertTrue(app.last_diagnostic_error)
 
     def test_finished_child_allows_normal_close(self):
-        app = self._app((None, 0), alive=False)
+        app = self._app(None, alive=False)
         app.close()
         app.root.destroy.assert_called_once()
 
     def test_confirmed_menu_reaches_terminate_with_command(self):
-        app = self._app(("menu", 7))
+        app = self._app({"kind": "menu", "gen": 7, "consumed": 7})
         app.close()
         app.session.terminate.assert_called_once()
         self.assertEqual(b"0\r", app.session.terminate.call_args.kwargs.get("menu_exit"))
