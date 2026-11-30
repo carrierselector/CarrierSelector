@@ -59,10 +59,10 @@ def _prompt_kind(prompt: str) -> str | None:
     Неизвестное приглашение публикуется без ready: окно не получает права
     ни на выход, ни на следующий шаг сценария.
     """
-    text = (prompt or "").strip()
+    text = " ".join((prompt or "").split())
     if text == MENU_PROMPT:
         return "menu"
-    if text.startswith(PAUSE_PROMPT.rstrip(".")):
+    if text == PAUSE_PROMPT:
         return "pause"
     return None
 

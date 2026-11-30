@@ -595,12 +595,16 @@ class DiagnosticExitTests(unittest.TestCase):
         app._ready_state = lambda: {"kind": "menu", "gen": 6, "consumed": 3}
         self.assertIsNone(app._diagnostic_menu_exit())
 
-    def test_unknown_or_busy_state_blocks_exit(self):
-        for state in (None, {"kind": "pause", "gen": 4, "consumed": 4}):
-            with self.subTest(state=state):
-                app = self._app(state)
-                self.assertIsNone(app._diagnostic_menu_exit())
-                app.session.send.assert_not_called()
+    def test_unknown_state_blocks_exit(self):
+        app = self._app(None)
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
+
+    def test_busy_pause_is_not_an_exit(self):
+        """Пауза не даёт выхода: можно только закрыть её пустой строкой."""
+        app = self._app({"kind": "pause", "gen": 4, "consumed": 4})
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_called_once_with(b"\r")
 
     def test_send_requires_accepted_previous_line(self):
         app = self._app({"kind": "menu", "gen": 5, "consumed": 4})
@@ -627,6 +631,74 @@ class DiagnosticExitTests(unittest.TestCase):
     def test_pending_steps_block_exit(self):
         app = self._app({"kind": "menu", "gen": 5, "consumed": 5}, pending=2)
         self.assertIsNone(app._diagnostic_menu_exit())
+
+    def test_single_snapshot_used_for_one_send(self):
+        """Один снимок на отправку: второй None не ломает вызов."""
+        app = self._app({"kind": "menu", "gen": 5, "consumed": 4})
+        calls = {"n": 0}
+
+        def ready_state():
+            calls["n"] += 1
+            return {"kind": "menu", "gen": 5, "consumed": 4} if calls["n"] == 1 else None
+
+        app._ready_state = ready_state
+        self.assertTrue(app.play_scripted("1"))
+        app.play.assert_called_once_with("1")
+
+    def test_revocation_blocks_exit_injection(self):
+        """Отзыв права действует и на выход, а не только на шаги."""
+        app = self._app({"kind": "menu", "gen": 9, "consumed": 9})
+        app._script_revoked = True
+        self.assertIsNone(app._diagnostic_menu_exit())
+        self.assertIn("отозвано", app.diagnostics_note)
+
+    def test_revocation_close_keeps_window(self):
+        app = self._app({"kind": "menu", "gen": 9, "consumed": 9})
+        app._script_revoked = True
+        app.persist = False
+        app.config = {}
+        app.hint = mock.Mock()
+        app.pal = {"text": "#000"}
+        app._stop_confirmed = lambda: False
+        app._remove_own_state = lambda: None
+        app.root = mock.Mock()
+        app.root.attributes.return_value = False
+        app.session.term = mock.Mock()
+        app.session.poll.return_value = None
+        app.close()
+        app.session.terminate.assert_not_called()
+        app.root.destroy.assert_not_called()
+
+    def test_final_pause_is_advanced_once(self):
+        """Сценарий закончился паузой: пустая строка, затем выход из меню."""
+        app = self._app({"kind": "pause", "gen": 4, "consumed": 3})
+        app._pending_gen = 3
+        answers = [("pause", 4, 3), ("pause", 4, 4), ("menu", 5, 4)]
+
+        def ready_state():
+            kind, gen, consumed = answers.pop(0) if answers else ("menu", 5, 4)
+            return {"kind": kind, "gen": gen, "consumed": consumed}
+
+        app._ready_state = ready_state
+        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
+        app.session.send.assert_called_once_with(b"\r")
+
+    def test_final_pause_without_ack_sends_nothing_more(self):
+        app = self._app({"kind": "pause", "gen": 4, "consumed": 3})
+        app._pending_gen = 3
+        app._ready_state = lambda: {"kind": "pause", "gen": 4, "consumed": 3}
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_called_once_with(b"\r")
+
+    def test_partial_fragments_edit_one_line(self):
+        """Фрагменты без Enter продолжают ту же строку, а не ждут приёма."""
+        app = self._app({"kind": "menu", "gen": 3, "consumed": 2})
+        app._pending_gen = 2
+        self.assertTrue(app.play_scripted("!ШТЫЕФДД"))
+        self.assertTrue(app.play_scripted("!^H^H"), "правка той же строки")
+        self.assertTrue(app.play_scripted(""), "завершение строки Enter")
+        self.assertEqual(3, app._pending_gen)
+        self.assertEqual(3, app.play.call_count)
 
     def test_driver_sends_one_step_at_a_time(self):
         app = self._app({"kind": "menu", "gen": 5, "consumed": 4})

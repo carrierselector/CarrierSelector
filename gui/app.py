@@ -2499,41 +2499,54 @@ class App:
             return None
         return {"kind": kind, "gen": gen, "consumed": consumed}
 
-    def _can_send_script(self) -> bool:
-        """Разрешён ли следующий шаг: предыдущая строка принята, приглашение новое."""
-        if getattr(self, "_script_revoked", False):
-            return False
+    def _snapshot(self):
+        """Один снимок состояния. None — доверять нельзя, право отзывается."""
         state = self._ready_state()
         if state is None:
-            # Неизвестное состояние навсегда отзывает право на ввод.
             self._script_revoked = True
-            return False
-        pending = getattr(self, "_pending_gen", 0)
-        if state["consumed"] < pending or state["gen"] <= pending:
-            return False
-        return True
+        return state
 
     def play_scripted(self, what):
-        """Шаг сценария. Отправляет только при подтверждённой очереди.
+        """Отправляет шаг сценария по одному снимку состояния.
 
-        Возвращает True, если строка отправлена. Право на следующий шаг
-        даёт только принятая предыдущая строка и новое приглашение.
+        Возвращает True только если строка действительно отправлена.
+        Фрагмент без Enter (`!` в начале) редактирует ту же строку ввода и
+        не создаёт обязательства приёма: строка ещё не отправлена в CLI.
+        Завершённая строка требует нового приглашения и становится
+        ожидающей приёма.
         """
-        if not self._can_send_script():
+        if getattr(self, "_script_revoked", False):
             return False
-        state = self._ready_state()
+        state = self._snapshot()
+        if state is None:
+            return False
+        pending = getattr(self, "_pending_gen", 0)
+        if state["consumed"] < pending:
+            return False
+        if str(what).startswith("!"):
+            if state["gen"] < pending:
+                return False
+            self.play(what)
+            return True
+        if state["gen"] <= pending:
+            return False
         self._pending_gen = state["gen"]
         self.play(what)
         return True
 
+    _prompt_ready = play_scripted
+
     def _diagnostic_menu_exit(self):
         """Команда выхода, подтверждённая состоянием CLI.
 
-        Право даёт только меню, о котором сообщил сам CLI, при условии что
-        все команды сценария приняты (consumed не меньше поколения отправки)
-        и новая очередь не появилась.
+        Право даёт только меню после принятой очереди. Если сценарий
+        закончился подтверждённой паузой, она закрывается одной пустой
+        строкой, и только затем запрашивается выход из нового меню.
         """
         if self.session is None or getattr(self.session, "term", None) is None:
+            return None
+        if getattr(self, "_script_revoked", False):
+            self.diagnostics_note = "право на ввод отозвано"
             return None
         script = getattr(self, "diagnostic_script", "")
         if script not in self.ALLOWED_DIAGNOSTIC_SCRIPTS:
@@ -2542,18 +2555,39 @@ class App:
         if getattr(self, "_script_pending", 0) > 0:
             self.diagnostics_note = "ввод по сценарию ещё не отработан"
             return None
-        state = self._ready_state()
-        pending = getattr(self, "_pending_gen", 0)
+        state = self._snapshot()
         if state is None:
             self.diagnostics_note = "состояние CLI недоступно или занято операцией"
             return None
+        pending = getattr(self, "_pending_gen", 0)
         if state["consumed"] < pending:
             self.diagnostics_note = "последняя команда сценария не принята CLI"
             return None
-        if state["kind"] != "menu" or state["gen"] <= pending:
+        if state["kind"] == "menu" and state["gen"] > pending:
+            return b"0\r"
+        if state["kind"] != "pause" or state["gen"] <= pending:
             self.diagnostics_note = "CLI не подтвердил готовность меню"
             return None
-        return b"0\r"
+        pause_gen = state["gen"]
+        self.session.send(b"\r")
+        self._pending_gen = pause_gen
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            try:
+                self._pump_once()
+            except Exception:  # noqa: BLE001 - кадр не должен мешать выходу
+                pass
+            state = self._snapshot()
+            if state is None:
+                return None
+            if state["consumed"] < pause_gen:
+                time.sleep(0.05)
+                continue
+            if state["kind"] == "menu" and state["gen"] > pause_gen:
+                return b"0\r"
+            time.sleep(0.05)
+        self.diagnostics_note = "меню не подтвердилось после выхода из паузы"
+        return None
 
     def _script_tick(self) -> None:
         """Драйвер сценария: одна строка за раз, каждая — после подтверждения."""
@@ -2565,12 +2599,13 @@ class App:
         if time.time() - getattr(self, "_script_started", 0) < due:
             self.root.after(25, self._script_tick)
             return
-        if not self._can_send_script():
+        if getattr(self, "_script_revoked", False):
+            return
+        if not self.play_scripted(what):
             self.root.after(50, self._script_tick)
             return
         steps.pop(0)
         self._script_pending = len(steps)
-        self.play_scripted(what)
         self.root.after(50, self._script_tick)
 
     def _diagnostic_failed(self) -> None:

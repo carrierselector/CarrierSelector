@@ -81,6 +81,18 @@ class StateChannelTests(unittest.TestCase):
         for prompt, payload in seen.items():
             self.assertNotIn("ready", payload, prompt)
 
+    def test_pause_prefix_extension_is_not_pause(self):
+        """Похожий текст — не пауза: сравнение только целиком."""
+        seen = {}
+
+        def fake_input(prompt=""):
+            seen[prompt] = self.read()
+            return ""
+
+        self._guarded(fake_input)
+        builtins.input("Нажмите Enter, чтобы вернуться в меню — другой запрос")
+        self.assertNotIn("ready", seen["Нажмите Enter, чтобы вернуться в меню — другой запрос"])
+
     def test_consumption_marks_the_exact_prompt(self):
         self._guarded(lambda prompt="": "x")
         builtins.input(launcher.MENU_PROMPT)
