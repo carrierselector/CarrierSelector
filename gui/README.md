@@ -40,6 +40,29 @@ python carrier_app.py
 python gui/launcher.py --cs-cli
 ```
 
+## Запуск готовой сборки
+
+| Система | Файлы | Что запускать |
+| --- | --- | --- |
+| macOS | `CarrierSelector.app` | приложение целиком |
+| Windows | `CarrierSelector.exe`, `CarrierSelector-cli.exe`, `_internal\` | `CarrierSelector.exe` |
+| Linux | `CarrierSelector/` | `./CarrierSelector` |
+
+На Windows оконный и консольный запуск — два файла: окно не может быть
+консолью, поэтому `CarrierSelector-cli.exe` держит терминал, а окно запускает
+его отдельным процессом. Папка `_internal\` содержит библиотеки и каталог
+профилей: её нельзя удалять, переименовывать или отделять от `.exe`.
+
+Консольный режим готовой сборки:
+
+```bash
+CarrierSelector --cs-cli          # macOS и Linux
+CarrierSelector-cli.exe --cs-cli  # Windows
+```
+
+Требования: macOS 11+, Windows 10/11 x64 с драйверами Apple (Apple Devices или
+iTunes), Linux x64 с `usbmuxd` и `libusb`.
+
 ## Сборка приложения
 
 Сборка выполняется PyInstaller по `packaging/CarrierSelectorGui.spec`:
