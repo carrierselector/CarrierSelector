@@ -113,6 +113,9 @@ class ZipPackagingTest(unittest.TestCase):
                 self.assertIn("--cs-cli", text)
                 self.assertNotIn("xattr -dr", text)
                 self.assertNotIn("{", text)
+                if kind == "linux":
+                    self.assertNotIn("python3-tk", text)
+                    self.assertNotIn("python3-qt", text)
 
     def test_readme_documents_system_theme_on_every_platform(self):
         """Во всех трёх README есть системная тема и нет следов ручного режима."""

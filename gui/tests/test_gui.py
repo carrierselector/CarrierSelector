@@ -970,6 +970,72 @@ class ScriptFinishRuleTests(unittest.TestCase):
         app.root.destroy.assert_not_called()
 
 
+class ReadyStateStartupTests(unittest.TestCase):
+    """Отсутствие файла состояния до первой публикации — ожидание, не отзыв.
+
+    На загруженном раннере окно успевало спросить состояние раньше, чем CLI
+    публиковал первое приглашение, и право отзывалось навсегда: сценарий
+    ввода не выполнялся вовсе. Отзыв остаётся для чужого и испорченного
+    канала и для пропажи файла после валидного состояния.
+    """
+
+    def _app(self, path):
+        app = gui_app.App.__new__(gui_app.App)
+        app.state_path = str(path)
+        app.state_token = "t-1"
+        app._script_revoked = False
+        return app
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cs-ready-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = Path(self.tmp) / "state.json"
+
+    def test_missing_file_before_first_publication_waits(self):
+        app = self._app(self.path)
+        self.assertEqual({}, app._ready_state())
+        self.assertEqual({}, app._snapshot())
+        self.assertFalse(app._script_revoked)
+
+    def test_missing_file_after_a_valid_state_revokes(self):
+        app = self._app(self.path)
+        self.path.write_text(json.dumps({"token": "t-1", "phase": "ready",
+                                         "ready": "menu", "gen": 1, "consumed": 0}),
+                             encoding="utf-8")
+        self.assertEqual({"kind": "menu", "gen": 1, "consumed": 0}, app._ready_state())
+        self.path.unlink()
+        self.assertIsNone(app._snapshot())
+        self.assertTrue(app._script_revoked)
+
+    def test_first_publication_allows_the_waiting_script_to_send(self):
+        app = self._app(self.path)
+        app.play = mock.Mock()
+        self.assertFalse(app.play_scripted("t"))
+        app.play.assert_not_called()
+        self.assertFalse(app._script_revoked)
+        self.path.write_text(json.dumps({"token": "t-1", "phase": "ready",
+                                         "ready": "menu", "gen": 1, "consumed": 0}),
+                             encoding="utf-8")
+        self.assertTrue(app.play_scripted("t"))
+        app.play.assert_called_once_with("t")
+        self.assertEqual(1, app._pending_gen)
+        self.assertFalse(app._script_revoked)
+
+    def test_foreign_token_revokes_without_a_previous_state(self):
+        app = self._app(self.path)
+        self.path.write_text(json.dumps({"token": "чужой", "phase": "ready",
+                                         "ready": "menu", "gen": 1, "consumed": 0}),
+                             encoding="utf-8")
+        self.assertIsNone(app._snapshot())
+        self.assertTrue(app._script_revoked)
+
+    def test_corrupt_file_revokes(self):
+        app = self._app(self.path)
+        self.path.write_text("{не json", encoding="utf-8")
+        self.assertIsNone(app._snapshot())
+        self.assertTrue(app._script_revoked)
+
+
 class ApnHelpViewportTests(unittest.TestCase):
     """п.6 в модели экрана: справка 6.5.1 целиком, начало доступно, строки не теряются.
 

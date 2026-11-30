@@ -2525,11 +2525,16 @@ class App:
             with open(self.state_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except FileNotFoundError:
-            return None
+            # Файла ещё нет — дочерний CLI не успел опубликовать первое
+            # состояние. Это ожидание, а не чужой канал: ввода всё равно не
+            # будет. Пропажа файла после того, как валидное состояние уже
+            # видели, — уже недостоверный канал.
+            return None if getattr(self, "_state_seen", False) else {}
         except (OSError, ValueError):
             return None
         if not isinstance(data, dict) or data.get("token") != self.state_token:
             return None
+        self._state_seen = True
         if data.get("critical") is not None:
             return {}
         phase = data.get("phase")
