@@ -577,7 +577,7 @@ class DiagnosticExitTests(unittest.TestCase):
         self.assertIn("не принята", app.diagnostics_note)
 
     def test_previously_queued_line_cannot_satisfy_exit(self):
-        """Интерливинг Codex: пока строка не принята, следующая не уходит."""
+        """Строки идут по одной: пока строка не принята, следующая не уходит."""
         # Пустая строка отправлена в поколение 3 (пауза) и ещё не принята.
         app = self._app({"kind": "pause", "gen": 3, "consumed": 2})
         app._pending_gen = 2
