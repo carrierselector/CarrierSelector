@@ -39,7 +39,7 @@ jobs:
             kind: windows
             source: dist/CarrierSelector
             arch: ""
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             label: Linux-x64
             title: "Linux x64"
             kind: linux

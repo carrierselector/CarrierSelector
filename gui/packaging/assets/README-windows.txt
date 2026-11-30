@@ -22,6 +22,12 @@
 Служба Apple Mobile Device Service должна быть запущена — её ставит iTunes
 или «Устройства Apple» для Windows.
 
+В 6.5.1 и раньше программа запускалась командным файлом CarrierSelector.cmd.
+В 6.5.2 командного файла нет: окно открывает CarrierSelector.exe, консольный
+режим — CarrierSelector-cli.exe --cs-cli. Рядом с ними обязательна папка
+_internal: в ней библиотеки и каталог профилей; без неё приложение не
+запустится, переносить .exe отдельно нельзя.
+
 Запуск: откройте папку CarrierSelector и запустите CarrierSelector.exe (окно).
 В терминале — CarrierSelector-cli.exe --cs-cli для классического меню.
 

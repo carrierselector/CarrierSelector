@@ -77,7 +77,8 @@ jobs:
             label: Windows-x64
             artifact: CarrierSelector-Windows-x64
             arch: ""
-          - os: ubuntu-24.04
+          # glibc 2.35: та же совместимость, что у 6.5.1 (Ubuntu 22.04+).
+          - os: ubuntu-22.04
             label: Linux-x64
             artifact: CarrierSelector-Linux-x64
             arch: ""
