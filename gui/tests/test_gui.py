@@ -776,6 +776,24 @@ class StateTransitionIntegrationTests(unittest.TestCase):
         app.session.send.assert_called_once_with(b"\r")
         self.assertFalse(app._script_revoked, "нормальный переход не отзывает право")
 
+    def test_gui_startup_then_real_cli_pause_consumed_menu(self):
+        app = self._app()
+        app.play = mock.Mock()
+        app._write_own_state(None)
+        self.assertFalse(app.play_scripted(""))
+        app.play.assert_not_called()
+        self.assertFalse(app._script_revoked)
+        self.publish_pause()
+        self.assertTrue(app.play_scripted(""))
+        self.assertEqual(4, app._pending_gen)
+        self.publish_consumed()
+        self.assertFalse(app.play_scripted("t"))
+        self.assertFalse(app._script_revoked)
+        self.publish_menu()
+        self.assertTrue(app.play_scripted("t"))
+        self.assertEqual(5, app._pending_gen)
+        self.assertEqual([mock.call(""), mock.call("t")], app.play.call_args_list)
+
     def test_driver_waits_through_the_completion_transition(self):
         app = self._app()
         app._script_steps = [(0.0, "2"), (0.0, "")]
@@ -1048,12 +1066,16 @@ class ReadyStateStartupTests(unittest.TestCase):
 
     def test_startup_record_requires_the_exact_gui_owner(self):
         for field, value in (("pid", os.getpid() + 1), ("gui", False),
-                             ("critical", "install"), ("token", "foreign")):
+                             ("critical", "install"), ("token", "foreign"),
+                             ("gui", None), ("phase", None), ("gen", 1)):
             with self.subTest(field=field):
                 app = self._app(self.path)
                 app._write_own_state(None)
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-                data[field] = value
+                if value is None:
+                    data.pop(field)
+                else:
+                    data[field] = value
                 self.path.write_text(json.dumps(data), encoding="utf-8")
                 self.assertIsNone(app._snapshot())
                 self.assertTrue(app._script_revoked)

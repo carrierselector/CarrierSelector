@@ -174,10 +174,16 @@ def build_readme(assets: Path, kind: str, version: str, label: str,
         "linux": ("CarrierSelector/CarrierSelector — окно (--cs-cli — консоль);\n"
                   "      папка CarrierSelector/_internal/ — библиотеки и каталог профилей"),
     }[kind]
+    mac_arch, mac_ci = (
+        ("Intel (x86_64)", "Intel") if "intel" in label.lower() else
+        ("Apple Silicon (arm64)", "Apple Silicon") if "apple silicon" in label.lower() else
+        ("выбранной сборки: Apple Silicon (arm64) или Intel (x86_64)", "Apple Silicon и Intel")
+    )
     replacements = {
         "{version}": version, "{label}": label, "{launcher}": launcher,
         "{app_entry}": app_entry, "{first_run_title}": titles[kind],
         "{log_dir}": log_dirs[kind],
+        "{mac_arch}": mac_arch, "{mac_ci}": mac_ci,
     }
     for token, value in replacements.items():
         text = text.replace(token, value)

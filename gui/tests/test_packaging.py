@@ -117,6 +117,20 @@ class ZipPackagingTest(unittest.TestCase):
                     self.assertNotIn("python3-tk", text)
                     self.assertNotIn("python3-qt", text)
 
+    def test_mac_readme_matches_the_selected_architecture(self):
+        for label, architecture, other in (
+                ("macOS Intel", "Intel (x86_64)", "Apple Silicon"),
+                ("macOS Apple Silicon", "Apple Silicon (arm64)", "Intel")):
+            with self.subTest(label=label):
+                text = self.make_zip.build_readme(
+                    PACKAGING / "assets", "mac", "6.5.2", label,
+                    "CarrierSelector.app", "./CarrierSelector.app/Contents/MacOS/CarrierSelector")
+                self.assertIn(f"Mac с процессором {architecture}, macOS 11", text)
+                self.assertIn(f"Эта сборка проверена в CI на {label.replace('macOS', 'macOS 15')}", text)
+                self.assertNotIn(other, text)
+                self.assertNotIn("12 или новее", text)
+                self.assertNotIn("{mac_", text)
+
     def test_readme_documents_system_theme_on_every_platform(self):
         """Во всех трёх README есть системная тема и нет следов ручного режима."""
         assets = PACKAGING / "assets"
