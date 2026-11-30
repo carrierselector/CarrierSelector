@@ -1021,6 +1021,43 @@ class ReadyStateStartupTests(unittest.TestCase):
         self.assertEqual(1, app._pending_gen)
         self.assertFalse(app._script_revoked)
 
+    def test_real_gui_startup_record_waits_until_the_cli_publishes(self):
+        app = self._app(self.path)
+        app.play = mock.Mock()
+        app._write_own_state(None)
+        self.assertEqual({}, app._snapshot())
+        self.assertFalse(app.play_scripted("t"))
+        app.play.assert_not_called()
+        self.assertFalse(app._script_revoked)
+        self.path.write_text(json.dumps({"token": "t-1", "phase": "ready",
+                                         "ready": "menu", "gen": 1, "consumed": 0}),
+                             encoding="utf-8")
+        self.assertTrue(app.play_scripted("t"))
+        app.play.assert_called_once_with("t")
+        self.assertFalse(app._script_revoked)
+
+    def test_gui_startup_record_reappearing_after_cli_state_revokes(self):
+        app = self._app(self.path)
+        self.path.write_text(json.dumps({"token": "t-1", "phase": "ready",
+                                         "ready": "menu", "gen": 1, "consumed": 0}),
+                             encoding="utf-8")
+        self.assertEqual("menu", app._snapshot()["kind"])
+        app._write_own_state(None)
+        self.assertIsNone(app._snapshot())
+        self.assertTrue(app._script_revoked)
+
+    def test_startup_record_requires_the_exact_gui_owner(self):
+        for field, value in (("pid", os.getpid() + 1), ("gui", False),
+                             ("critical", "install"), ("token", "foreign")):
+            with self.subTest(field=field):
+                app = self._app(self.path)
+                app._write_own_state(None)
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                data[field] = value
+                self.path.write_text(json.dumps(data), encoding="utf-8")
+                self.assertIsNone(app._snapshot())
+                self.assertTrue(app._script_revoked)
+
     def test_foreign_token_revokes_without_a_previous_state(self):
         app = self._app(self.path)
         self.path.write_text(json.dumps({"token": "чужой", "phase": "ready",

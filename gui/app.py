@@ -2335,7 +2335,8 @@ class App:
 
     def _write_own_state(self, name):
         """Начальное состояние окна: idle либо запись о своей сессии."""
-        payload = {"critical": name, "pid": os.getpid(), "token": self.state_token, "gui": True}
+        payload = {"critical": name, "pid": os.getpid(), "token": self.state_token,
+                   "gui": True, "phase": "starting"}
         tmp = f"{self.state_path}.gui.tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -2534,6 +2535,12 @@ class App:
             return None
         if not isinstance(data, dict) or data.get("token") != self.state_token:
             return None
+        if data.get("phase") == "starting":
+            # Только собственная начальная запись окна, до первой публикации
+            # CLI, означает ожидание. После старта её повтор недостоверен.
+            expected = {"critical": None, "pid": os.getpid(),
+                        "token": self.state_token, "gui": True, "phase": "starting"}
+            return {} if data == expected and not getattr(self, "_state_seen", False) else None
         self._state_seen = True
         if data.get("critical") is not None:
             return {}
