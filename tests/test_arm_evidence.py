@@ -79,9 +79,12 @@ else:
         }
 
     @staticmethod
-    def job(conclusion, steps=30, name='Tests macos-15'):
+    def job(conclusion, steps=30, name='Tests macos-15', runner_id=None, labels=('macos-15',)):
+        if runner_id is None:
+            runner_id = 0 if conclusion == 'cancelled' else 424242
         return {'id': 11, 'name': name, 'conclusion': conclusion,
-                'steps': [{'name': f'step {index}'} for index in range(steps)]}
+                'steps': [{'name': f'step {index}'} for index in range(steps)],
+                'runner_id': runner_id, 'labels': list(labels)}
 
     def verify(self):
         return subprocess.run(
@@ -157,3 +160,30 @@ else:
         result = self.verify()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('unavailable within bound', result.stdout)
+
+    def test_cancelled_after_runner_assignment_is_rejected(self):
+        # Early runner assignment means the job could have run: not capacity.
+        self.scenario([self._run_fixture('failure')],
+                      [self.job('cancelled', steps=0, runner_id=777)],
+                      [{'annotation_level': 'failure',
+                        'message': 'The job was not acquired by Runner of type hosted even after multiple attempts'}])
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('after a runner', result.stdout)
+
+    def test_cancelled_with_wrong_runner_labels_is_rejected(self):
+        self.scenario([self._run_fixture('failure')],
+                      [self.job('cancelled', steps=0, labels=('ubuntu-latest',))],
+                      [{'annotation_level': 'failure',
+                        'message': 'The job was not acquired by Runner of type hosted even after multiple attempts'}])
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('macOS arm64 job was expected', result.stdout)
+
+    def test_truncated_capacity_annotation_is_rejected(self):
+        self.scenario([self._run_fixture('failure')], [self.job('cancelled', steps=0)],
+                      [{'annotation_level': 'failure',
+                        'message': 'the job was not acquired by runner'}])
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('without the GitHub capacity annotation', result.stdout)

@@ -88,6 +88,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-logs-${{ matrix.os }}-py${{ matrix.python }}
+          # Повтор того же job заменяет его собственный набор файлов.
+          overwrite: true
           path: |
             dependency-versions.log
             test-results.log

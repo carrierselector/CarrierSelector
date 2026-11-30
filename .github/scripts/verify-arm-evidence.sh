@@ -57,7 +57,9 @@ import json, sys
 data = json.load(sys.stdin)
 for job in data.get("jobs") or []:
     print("\t".join([str(job.get("id")), job.get("name") or "",
-                     job.get("conclusion") or "-", str(len(job.get("steps") or []))]))
+                     job.get("conclusion") or "-", str(len(job.get("steps") or [])),
+                     str(job.get("runner_id") or 0),
+                     ",".join(job.get("labels") or [])]))
 '
 }
 
@@ -120,7 +122,7 @@ case "$conclusion" in
   success)
     jobs=$(jobs_of "$run_id")
     [[ -n "$jobs" ]] || die "ARM run $run_id reports success without jobs; evidence rejected"
-    while IFS=$'\t' read -r _ _ job_conclusion steps; do
+    while IFS=$'\t' read -r _ _ job_conclusion steps _runner _labels; do
       [[ "$job_conclusion" == success ]] || die "ARM run $run_id is success but a job is $job_conclusion"
       ((steps > 0)) || die "ARM run $run_id has a successful job with zero executed steps"
     done <<<"$jobs"
@@ -139,11 +141,13 @@ candidate_id=''
 candidate_name=''
 jobs=$(jobs_of "$run_id")
 [[ -n "$jobs" ]] || die "ARM run $run_id has no jobs; evidence rejected"
-while IFS=$'\t' read -r job_id job_name job_conclusion steps; do
+while IFS=$'\t' read -r job_id job_name job_conclusion steps runner_id labels; do
   case "$job_conclusion" in
     success|skipped) continue ;;
     cancelled)
       ((steps == 0)) || die "ARM job '$job_name' was cancelled after $steps steps: executed tests were interrupted, not infrastructure"
+      ((runner_id == 0)) || die "ARM job '$job_name' was cancelled after a runner (id $runner_id) was assigned: not a pre-runner capacity cancellation"
+      [[ ",$labels," == *,macos-15,* ]] || die "ARM job '$job_name' has labels '$labels': a macOS arm64 job was expected"
       [[ -z "$candidate_id" ]] || die "ARM run $run_id has more than one cancelled-before-start job"
       candidate_id=$job_id
       candidate_name=$job_name
@@ -162,7 +166,7 @@ while IFS=$'\t' read -r _ message; do
   [[ -n "$message" ]] || continue
   lower=$(printf '%s' "$message" | tr '[:upper:]' '[:lower:]')
   case "$lower" in
-    *'not acquired by runner'*) capacity_text=$message ;;
+    *'not acquired by runner of type hosted'*) capacity_text=$message ;;
     *'is not supported'*) unsupported_text=$message ;;
   esac
 done <<<"$annotations"
