@@ -5,6 +5,7 @@ import io
 import json
 import os
 import plistlib
+import re
 import tempfile
 import unittest
 import uuid
@@ -199,9 +200,21 @@ class WorkflowGuardTests(unittest.TestCase):
         self.assertIn('CarrierSelector v.', build)
 
     def test_each_workflow_runs_the_discovery_check(self):
-        for name in ('gui-ci.yml', 'tests.yml'):
+        # Общие тестовые шаги вынесены в composite action: проверка должна
+        # находиться либо в самом workflow, либо в действии, которое он
+        # вызывает. Ссылка на несуществующее действие — отдельная ошибка.
+        for name in ('gui-ci.yml', 'tests.yml', 'arm-tests.yml'):
             with self.subTest(workflow=name):
-                self.assertIn('python tools/check_test_discovery.py', self.read(name))
+                sources = [self.read(name)]
+                for local in re.findall(r'uses:\s*(\./\.github/actions/[\w./-]+)',
+                                        sources[0]):
+                    action = Path(local) / 'action.yml'
+                    self.assertTrue(action.is_file(), f'{name}: нет {action}')
+                    sources.append(action.read_text(encoding='utf-8'))
+                self.assertTrue(
+                    any('python tools/check_test_discovery.py' in source
+                        for source in sources),
+                    f'{name} не запускает проверку обнаружения тестов')
 
 
 class DiscoveryCheckTests(unittest.TestCase):
