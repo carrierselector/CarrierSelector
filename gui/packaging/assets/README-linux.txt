@@ -1,5 +1,6 @@
 ===requirements===
-  • Linux x86-64 с X11 или Wayland и рабочим Tk 8.6+ (пакет python3-tk).
+  • Linux x86-64 с графической сессией X11 или Wayland. Python и Tk входят
+    в сборку, отдельно устанавливать python3-tk не нужно.
   • iPhone с 5G: от iPhone 12 и SE 3 до iPhone 18 Pro Max US и iPhone Duo,
     включая mini, Plus, Pro, Pro Max.
   • iOS 26.6–26.7 или iOS 27.x.
@@ -11,17 +12,20 @@
     поддерживаются — программа попросит оставить один.
 
 ===first_run===
-Архив распаковывается в папку `CarrierSelector`; программа лежит внутри неё:
+Архив распаковывается в папку `CarrierSelector v{version} - Linux x64`, программа
+лежит во вложенной папке `CarrierSelector`:
 
-  cd CarrierSelector
+  cd "CarrierSelector v{version} - Linux x64/CarrierSelector"
   chmod +x CarrierSelector
   ./CarrierSelector
 
 Для классического меню — ./CarrierSelector --cs-cli.
 
-Если окно не открывается, проверьте, что установлен Tk:
-  python3 -c "import tkinter; print(tkinter.TkVersion)"
-Нужна версия 8.6 или новее.
+Если окно не открывается, проверьте графическую сессию: переменные DISPLAY
+(для X11) или WAYLAND_DISPLAY (для Wayland) и наличие libX11 в системе.
+Tk и Python уже внутри сборки — устанавливать python3-tk не требуется;
+сообщение «couldn't connect to display» означает отсутствие графической
+сессии, а не нехватку библиотек программы.
 
 ===console===
   ./CarrierSelector --cs-cli

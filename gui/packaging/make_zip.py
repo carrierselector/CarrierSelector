@@ -163,7 +163,17 @@ def build_readme(assets: Path, kind: str, version: str, label: str,
         if name not in platform:
             raise SystemExit(f"в README-{kind}.txt нет блока ==={name}===")
         text = text.replace("{" + name + "}", platform[name])
-    app_entry = {"mac": "CarrierSelector.app", "windows": "CarrierSelector.exe"}.get(kind, "CarrierSelector")
+    # Что именно лежит в папке сборки: у Windows и Linux это вложенная папка
+    # приложения (onedir), у macOS — пакет .app. Строка попадает в «СОСТАВ
+    # АРХИВА», поэтому она обязана совпадать с фактической раскладкой ZIP.
+    app_entry = {
+        "mac": "CarrierSelector.app — программа (окно с журналом операций)",
+        "windows": ("CarrierSelector\\CarrierSelector.exe — окно; рядом "
+                    "CarrierSelector-cli.exe — консоль;\n"
+                    "      папка CarrierSelector\\_internal\\ — библиотеки и каталог профилей"),
+        "linux": ("CarrierSelector/CarrierSelector — окно (--cs-cli — консоль);\n"
+                  "      папка CarrierSelector/_internal/ — библиотеки и каталог профилей"),
+    }[kind]
     replacements = {
         "{version}": version, "{label}": label, "{launcher}": launcher,
         "{app_entry}": app_entry, "{first_run_title}": titles[kind],

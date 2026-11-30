@@ -36,8 +36,9 @@ jobs:
           cd artifacts
           ls -l
           # Пользовательские ZIP лежат в gui/out/, компактные tar.gz — в
-          # корне: манифест обязан покрывать оба набора, иначе релизные
-          # архивы остаются без контрольных сумм.
+          # корне. В релиз уходят только четыре ZIP и этот манифест, поэтому
+          # строки манифеста — ровно имена скачанных файлов без папок: иначе
+          # `sha256sum -c SHA256SUMS.txt` у пользователя не находит файлы.
           mapfile -t zips < <(find . -type f -name '*.zip' | sort)
           mapfile -t tars < <(find . -type f -name '*.tar.gz' | sort)
           echo "ZIP: ${#zips[@]}, tar.gz: ${#tars[@]}"
@@ -45,8 +46,24 @@ jobs:
             echo "ожидалось 4 ZIP и 4 tar.gz, получено ${#zips[@]} и ${#tars[@]}"
             exit 1
           fi
-          sha256sum "${zips[@]}" "${tars[@]}" | sed 's#  \./#  ./#' > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          rm -rf publish && mkdir publish
+          for zip in "${zips[@]}"; do
+            cp "$zip" "publish/$(basename "$zip")"
+          done
+          ( cd publish && sha256sum -- *.zip > SHA256SUMS.txt )
+          lines=$(wc -l < publish/SHA256SUMS.txt)
+          echo "строк в манифесте: $lines"
+          cat publish/SHA256SUMS.txt
+          if [ "$lines" -ne 4 ]; then
+            echo "в манифесте должно быть ровно 4 строки пользовательских ZIP, получено $lines"
+            exit 1
+          fi
+          # Имена в манифесте обязаны совпадать с тем, что пользователь скачает
+          # из релиза: только базовое имя ZIP, без каталогов и префиксов.
+          if grep -vE '^[0-9a-f]{64}  CarrierSelector-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9-]+\.zip$' publish/SHA256SUMS.txt; then
+            echo "в манифесте есть строка с неожиданным путём или именем"
+            exit 1
+          fi
       # Справочный вывод: жёсткие ссылки уже проверены гейтом в gui-ci.yml.
       - name: Print hardlink counts (informational)
         run: |
@@ -60,4 +77,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-checksums
-          path: artifacts/SHA256SUMS.txt
+          path: artifacts/publish/SHA256SUMS.txt

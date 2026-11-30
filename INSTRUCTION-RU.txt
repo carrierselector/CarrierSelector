@@ -1,7 +1,9 @@
 CarrierSelector v.6.5.2 — подробная инструкция
 ============================================
 
-1. Полностью распакуйте архив.
+1. Полностью распакуйте архив. Внутри будет папка
+   CarrierSelector v6.5.2 - <платформа>: в ней README.txt, SHA256.txt и сама
+   программа (на Windows и Linux — во вложенной папке CarrierSelector).
 2. Подключите по USB только один iPhone, разблокируйте его и подтвердите
    «Доверять этому компьютеру».
 3. Запустите CarrierSelector.app (macOS), CarrierSelector.exe (Windows) или
@@ -16,6 +18,7 @@ macOS 11 или новее:
   Сборка не подписана Developer ID и не нотаризована: см. раздел про macOS.
 
 Windows 10/11 x64 — нужны драйверы Apple (Apple Devices или iTunes):
+  Внутри папки CarrierSelector:
   CarrierSelector.exe      окно с журналом, запуск двойным щелчком;
   CarrierSelector-cli.exe  консольный режим: CarrierSelector-cli.exe --cs-cli;
   _internal\              библиотеки и каталог профилей.
@@ -27,7 +30,10 @@ Windows 10/11 x64 — нужны драйверы Apple (Apple Devices или iT
   это собранное приложение.
 
 Linux x64 — нужны usbmuxd и libusb (обычно пакеты usbmuxd и libusb-1.0-0):
+  Внутри папки CarrierSelector:
   ./CarrierSelector           окно;  ./CarrierSelector --cs-cli — консоль.
+  Python и Tk входят в сборку: python3-tk устанавливать не нужно, нужна
+  только графическая сессия X11 или Wayland.
   Проверено в CI на Ubuntu 24.04 x64; другие дистрибутивы с glibc
   не проверялись.
 

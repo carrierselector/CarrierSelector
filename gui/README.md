@@ -45,8 +45,11 @@ python gui/launcher.py --cs-cli
 | Система | Файлы | Что запускать |
 | --- | --- | --- |
 | macOS | `CarrierSelector.app` | приложение целиком |
-| Windows | `CarrierSelector.exe`, `CarrierSelector-cli.exe`, `_internal\` | `CarrierSelector.exe` |
-| Linux | `CarrierSelector/` | `./CarrierSelector` |
+| Windows | в папке `CarrierSelector`: `CarrierSelector.exe`, `CarrierSelector-cli.exe`, `_internal\` | `CarrierSelector.exe` |
+| Linux | папка `CarrierSelector/` с исполняемым файлом и `_internal/` | `./CarrierSelector` |
+
+Каждый ZIP распаковывается в папку `CarrierSelector v6.5.2 - <платформа>`;
+программа лежит в ней (на Windows и Linux — во вложенной папке `CarrierSelector`).
 
 На Windows оконный и консольный запуск — два файла: сборка делает оконный
 загрузчик (`console=False`) и консольный (`console=True`) отдельно, поэтому

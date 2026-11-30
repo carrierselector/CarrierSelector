@@ -82,25 +82,39 @@
 | Система | Что нужно | Как запускать |
 |---|---|---|
 | macOS 11+ (Apple Silicon или Intel) | ничего дополнительно | `CarrierSelector.app` |
-| Windows 10/11 x64 | Apple Devices или iTunes (драйверы Apple Mobile Device) | `CarrierSelector.exe` |
-| Linux x64 | `usbmuxd` и `libusb` | `./CarrierSelector` |
+| Windows 10/11 x64 | Apple Devices или iTunes (драйверы Apple Mobile Device) | `CarrierSelector\CarrierSelector.exe` |
+| Linux x64 | `usbmuxd` и `libusb` | `CarrierSelector/CarrierSelector` |
+
+**Что внутри архива.** Каждый ZIP распаковывается в папку
+`CarrierSelector v6.5.2 - <платформа>`; в ней `README.txt`, `SHA256.txt` и сама
+программа. На macOS это пакет `CarrierSelector.app`. На Windows и Linux
+PyInstaller собирает папку, поэтому рядом лежит каталог `CarrierSelector`:
+в Windows в нём `CarrierSelector.exe`, `CarrierSelector-cli.exe` и `_internal\`,
+в Linux — исполняемый файл `CarrierSelector` и `_internal/`.
 
 **Консольный режим** сохранён на всех системах:
 
 ```bash
-# macOS: внутри пакета приложения, из папки, где лежит CarrierSelector.app
+# macOS: из папки, где лежит CarrierSelector.app
 CarrierSelector.app/Contents/MacOS/CarrierSelector --cs-cli
-# Linux: из папки сборки
+# Linux: из папки CarrierSelector, где лежит исполняемый файл
 ./CarrierSelector --cs-cli
-# Windows: из папки сборки
+# Windows: из папки CarrierSelector, где лежат оба .exe
 CarrierSelector-cli.exe --cs-cli
 ```
+
+**Проверка контрольных сумм.** Рядом с архивами в релизе лежит
+`SHA256SUMS.txt` — четыре строки с именами самих ZIP, без путей. Скачайте
+архивы и манифест в одну папку и выполните `shasum -a 256 -c SHA256SUMS.txt`
+(macOS, Linux) или проверьте значения вручную на Windows:
+`certutil -hashfile <файл> SHA256`.
 
 В архивах нет команды, устанавливаемой в `PATH`: запускайте файлы по месту.
 
 **Windows: переход с CMD на EXE.** В 6.5.1 и раньше программа запускалась
 командным файлом в консоли. В 6.5.2 она поставляется собранным приложением, а
-консоль внутри окна запускается отдельным процессом. В папке сборки лежат:
+консоль внутри окна запускается отдельным процессом. В папке
+`CarrierSelector\` внутри архива лежат:
 
 - `CarrierSelector.exe` — окно с журналом; запускается двойным щелчком;
 - `CarrierSelector-cli.exe` — тот же движок в консольном режиме; окно запускает
