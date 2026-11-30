@@ -45,10 +45,21 @@ def _request_shutdown(signum, frame):  # noqa: ARG001 - нужен обрабо�
     raise KeyboardInterrupt
 
 
-def _write_state(name: str | None, *, required: bool = False, stopped: bool = False) -> None:
+_state_rev = 0
+
+
+def _prompt_kind(prompt: str) -> str:
+    """Вид приглашения: пауза после действия или основное меню."""
+    return "pause" if "Нажмите Enter" in (prompt or "") else "menu"
+
+
+def _write_state(name: str | None, *, required: bool = False,
+                 stopped: bool = False, ready: str | None = None) -> None:
     """Пишет состояние операции. required=True — при неудаче запрещает операцию.
 
     stopped=True — подтверждение окну: меню завершилось, новых операций не будет.
+    ready — приглашение, на котором CLI ждёт ввод. Каждая запись увеличивает
+    счётчик rev, поэтому окно может отличить новое ожидание от прежнего.
     """
     if required and _shutdown_requested:
         raise StateChannelError("окно запросило закрытие: новая операция запрещена")
@@ -57,9 +68,14 @@ def _write_state(name: str | None, *, required: bool = False, stopped: bool = Fa
         if required:
             raise StateChannelError("канал состояния не задан")
         return
-    payload = {"critical": name, "pid": os.getpid(), "token": os.environ.get(TOKEN_ENV, "")}
+    global _state_rev
+    _state_rev += 1
+    payload = {"critical": name, "pid": os.getpid(),
+               "token": os.environ.get(TOKEN_ENV, ""), "rev": _state_rev}
     if stopped:
         payload["stopped"] = True
+    if ready is not None:
+        payload["ready"] = ready
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -85,7 +101,19 @@ def _guard_input() -> None:
     def guarded(prompt=""):
         if _shutdown_requested:
             raise EOFError
-        return original(prompt)
+        # Подтверждение окну, что CLI действительно ждёт ввод на этом
+        # приглашении; после возврата строки rev увеличится и отметит приём.
+        try:
+            _write_state(None, ready=_prompt_kind(prompt))
+        except StateChannelError:
+            pass
+        try:
+            return original(prompt)
+        finally:
+            try:
+                _write_state(None)
+            except StateChannelError:
+                pass
 
     builtins.input = guarded
 

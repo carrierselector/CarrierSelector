@@ -2474,41 +2474,31 @@ class App:
     # в произвольную команду сценария.
     ALLOWED_DIAGNOSTIC_SCRIPTS = ("", "1=t,2=,3=-1")
 
-    # Сравниваются приглашения без пробелов: перенос строки не ломает проверку.
-    MENU_PROMPT = "Выберитедействие:"
-    PAUSE_PROMPT = "НажмитеEnter,чтобывернутьсявменю..."
+    def _ready_state(self):
+        """Приглашение, на котором CLI ждёт ввод: (вид, rev) или (None, 0).
 
-    def _live_suffix(self, lines: int = 4) -> str:
-        """Хвост живого документа: последнее, что выдал CLI.
-
-        Берётся не вид пользователя (он может стоять на справке или в старой
-        прокрутке), а конец документа при offset=0: именно там находится
-        текущее приглашение. Пробелы схлопываются: перенос строки внутри
-        приглашения не должен ломать сравнение.
+        Это подтверждение самого процесса, а не догадка по выводу: CLI пишет
+        его перед каждым input() и увеличивает rev после возврата строки.
         """
         try:
-            text = self.screen.plain_text(0)
-        except Exception:  # noqa: BLE001 - экран не должен мешать закрытию
-            return ""
-        tail = "\n".join(text.splitlines()[-lines:])
-        # Пробелы убираются целиком: жёсткий перенос внутри слова («действие»)
-        # вставляет перевод строки в само приглашение, и сравнение с пробелом
-        # на этом месте не сработало бы.
-        return "".join(tail.split())
-
-    def _drain(self) -> None:
-        """Забирает уже прочитанное, чтобы хвост был актуальным."""
-        try:
-            self._pump_once()
-        except Exception:  # noqa: BLE001 - сбой кадра не должен мешать закрытию
-            pass
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None, 0
+        if not isinstance(data, dict) or data.get("token") != self.state_token:
+            return None, 0
+        kind = data.get("ready")
+        rev = data.get("rev")
+        if kind not in ("menu", "pause") or not isinstance(rev, int):
+            return None, 0
+        return kind, rev
 
     def _diagnostic_menu_exit(self):
-        """Команда выхода из меню по текущему приглашению.
+        """Команда выхода, подтверждённая состоянием CLI.
 
-        Приглашение доказывается только хвостом живого документа: старая
-        строка в прокрутке или заголовок справки ничего не подтверждают.
-        Возвращает байты команды или None, если состояние неизвестно.
+        Возвращает байты команды или None. Право на выход даёт только
+        приглашение, о котором сообщил сам CLI после последней команды
+        сценария; прирост вывода подтверждением не считается.
         """
         if self.session is None or getattr(self.session, "term", None) is None:
             return None
@@ -2517,34 +2507,42 @@ class App:
             self.diagnostics_note = "сценарий вне разрешённого диагностического набора"
             return None
         if getattr(self, "_script_pending", 0) > 0:
-            # Сценарий ещё выполняется: подавать выход нельзя, ввод в очереди.
             self.diagnostics_note = "ввод по сценарию ещё не отработан"
             return None
-        self._drain()
-        if self._live_progress() <= getattr(self, "_last_script_send", 0):
-            # После последней команды сценария новый вывод не пришёл: значит
-            # она ещё не отработана, и выход попал бы в её приглашение.
-            self.diagnostics_note = "после команды сценария нет нового вывода"
-            return None
-        suffix = self._live_suffix()
-        if suffix.endswith(self.MENU_PROMPT):
+        mark = getattr(self, "_last_script_rev", 0)
+        kind, rev = self._ready_state()
+        if kind == "menu" and rev > mark:
             return b"0\r"
-        if suffix.endswith(self.PAUSE_PROMPT):
-            # Приглашение Enter закрывается пустой строкой; команда выхода
-            # отправляется только после НОВОГО вывода с приглашением меню.
-            before = self._live_progress()
+        if kind == "pause" and rev > mark:
+            # Пауза закрывается пустой строкой; выход подаётся только после
+            # нового подтверждения меню, а не по приросту вывода.
             self.session.send(b"\r")
             deadline = time.time() + 3.0
             while time.time() < deadline:
-                self._drain()
-                if self._live_progress() != before and \
-                        self._live_suffix().endswith(self.MENU_PROMPT):
+                try:
+                    self._pump_once()
+                except Exception:  # noqa: BLE001 - кадр не должен мешать выходу
+                    pass
+                kind, rev2 = self._ready_state()
+                if kind == "menu" and rev2 > rev:
                     return b"0\r"
                 time.sleep(0.05)
-            self.diagnostics_note = "приглашение меню не появилось после Enter"
+            self.diagnostics_note = "CLI не подтвердил меню после выхода из паузы"
             return None
-        self.diagnostics_note = "текущее приглашение CLI не распознано"
+        self.diagnostics_note = "CLI не подтвердил готовность меню"
         return None
+
+    def play_scripted(self, what) -> None:
+        """Отправка шага сценария с отметкой состояния на момент отправки.
+
+        Единая точка для окна и тестов: отметка rev берётся у самого CLI,
+        поэтому выход не попадёт в ещё не принятую команду.
+        """
+        self._script_pending = max(0, getattr(self, "_script_pending", 1) - 1)
+        kind, rev = self._ready_state()
+        if kind:
+            self._last_script_rev = rev
+        self.play(what)
 
     def _diagnostic_failed(self) -> None:
         """Живой CLI в неизвестном состоянии: закрываться нельзя."""
@@ -2553,10 +2551,6 @@ class App:
         print(f"Диагностика: {note}; окно не закрывается, CLI остаётся живым",
               file=sys.stderr)
         self._hint_stopping()
-
-    def _live_progress(self) -> int:
-        """Счётчик дошедшего вывода: доказывает, что пришло новое."""
-        return int(getattr(self.session, "bytes_read", 0))
 
     def _poll_close(self) -> None:
         """Ждём подтверждения остановки, не прерывая очистку операции."""
@@ -2811,17 +2805,9 @@ def main(argv=None) -> int:
     # ничего не подаёт.
     app.diagnostic_script = args.script.strip()
 
-    def play_scripted(what):
-        app._script_pending = max(0, getattr(app, "_script_pending", 1) - 1)
-        app.play(what)
-        # Отметка после отправки: выход нельзя подавать, пока после последней
-        # команды сценария не пришёл новый вывод.
-        app._last_script_send = (app.session.bytes_read
-                                 if app.session is not None else 0)
-
     for step in steps:
         when, _, what = step.partition("=")
-        app.root.after(int(float(when) * 1000), play_scripted, what)
+        app.root.after(int(float(when) * 1000), app.play_scripted, what)
 
     def finish():
         if args.diag_widgets:

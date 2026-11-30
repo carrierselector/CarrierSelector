@@ -546,144 +546,98 @@ class MenuParityTests(unittest.TestCase):
 
 
 class DiagnosticExitTests(unittest.TestCase):
-    """Выход из меню по живому приглашению, без догадок и лишних команд."""
+    """Выход только по подтверждению состояния, а не по выводу."""
 
-    def _app(self, live, view=None, progress=1):
+    def _app(self, ready, rev=5, script=""):
         app = gui_app.App.__new__(gui_app.App)
-        app.offset = 40
+        app.offset = 0
         app.diagnostic = True
-        app.diagnostic_script = ""
+        app.diagnostic_script = script
         app.diagnostics_note = ""
-        app.screen = mock.Mock()
-        texts = {"live": live, "view": view if view is not None else live}
-
-        def plain_text(offset=0):
-            return texts["live"] if offset == 0 else texts["view"]
-
-        app.screen.plain_text.side_effect = plain_text
+        app._script_pending = 0
+        app._last_script_rev = 4
+        app._ready_state = lambda: (ready, rev)
         app._pump_once = lambda: None
         app.session = mock.Mock()
         app.session.term = mock.Mock()
-        app.session.bytes_read = progress
         return app
 
-    def test_menu_prompt_gets_exit_choice(self):
-        app = self._app("0. Выход\nВыберите действие: ")
+    def test_menu_confirmation_gives_exit_choice(self):
+        app = self._app("menu")
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
 
-    def test_wrapped_prompt_still_matches(self):
-        """Жёсткий перенос внутри слова не ломает опознание приглашения."""
-        app = self._app("0. Выход\nВыберите дейст\nвие: ")
-        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
-
-    def test_help_view_does_not_hide_live_pause(self):
-        """Заголовок справки в виде не мешает живому приглашению Enter."""
-        live = "Действие прервано.\nНажмите Enter, чтобы вернуться в меню... "
-        view = "Справка: APN и MMS\nВыберите действие: "  # старая прокрутка
-        app = self._app(live, view=view)
-        sent = {"cr": False}
-        app.session.send.side_effect = lambda data: sent.__setitem__("cr", True)
-
-        def pump():
-            # Новое приглашение появляется только после Enter.
-            if not sent["cr"]:
-                return
-            app.session.bytes_read += 1
-            app.screen.plain_text.side_effect = lambda offset=0: (
-                "0. Выход\nВыберите действие: " if offset == 0 else view)
-
-        app._pump_once = pump
-        self.assertEqual(b"0\r", app._diagnostic_menu_exit())
-        app.session.send.assert_called_once_with(b"\r")
-        self.assertEqual(40, app.offset, "позиция чтения не должна меняться")
-
-    def test_old_menu_in_scrollback_while_action_runs(self):
-        """Старое приглашение выше не считается: идёт операция — молчание."""
-        live = ("Выберите действие: \n1. Привязать пакет\n"
-                "Отправляю пакет сброса...\nПерезагружаю iPhone...")
-        app = self._app(live)
+    def test_stale_revision_is_not_enough(self):
+        """Прежнее приглашение с тем же rev не считается подтверждением."""
+        app = self._app("menu", rev=4)
         self.assertIsNone(app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
-        self.assertTrue(app.diagnostics_note)
+        self.assertIn("не подтвердил", app.diagnostics_note)
 
-    def test_old_menu_and_current_pause(self):
-        """Старое меню и текущее приглашение Enter: сначала CR, потом 0."""
-        live = ("0. Выход\nВыберите действие: \n"
-                "Нажмите Enter, чтобы вернуться в меню... ")
-        app = self._app(live)
-        sent = {"cr": False}
-        app.session.send.side_effect = lambda data: sent.__setitem__("cr", True)
+    def test_output_growth_alone_is_not_confirmation(self):
+        """Прирост вывода без смены состояния не даёт права на выход."""
+        app = self._app("menu", rev=4)
+        app.session.bytes_read = 10_000
+        self.assertIsNone(app._diagnostic_menu_exit())
+        app.session.send.assert_not_called()
 
-        def pump():
-            if not sent["cr"]:
-                return
-            app.session.bytes_read += 1
-            app.screen.plain_text.side_effect = lambda offset=0: (
-                "0. Выход\nВыберите действие: ")
+    def test_pause_waits_for_new_menu_confirmation(self):
+        app = self._app("pause", rev=6)
+        answers = [("pause", 6), ("menu", 7)]
 
-        app._pump_once = pump
+        def ready_state():
+            return answers.pop(0) if answers else ("menu", 7)
+
+        app._ready_state = ready_state
         self.assertEqual(b"0\r", app._diagnostic_menu_exit())
         app.session.send.assert_called_once_with(b"\r")
 
-    def test_last_script_command_without_new_output_blocks_injection(self):
-        """Фикстура Codex: команда отправлена, нового вывода нет — тишина."""
-        app = self._app("0. Выход\nВыберите действие: ")
-        app._script_pending = 1
-        app._last_script_send = 50
-        app.session.bytes_read = 50
-        sent = []
-        app.session.send.side_effect = sent.append
-
-        def play_scripted(what):
-            app._script_pending = max(0, app._script_pending - 1)
-            app.session.send(what.encode())
-            app._last_script_send = app.session.bytes_read
-
-        play_scripted("1")
-        self.assertEqual([b"1"], sent)
-        self.assertIsNone(app._diagnostic_menu_exit(),
-                          "выход не должен попасть в непринятую команду")
-        self.assertEqual([b"1"], sent, "лишних байтов быть не должно")
-        self.assertIn("нового вывода", app.diagnostics_note)
-
-    def test_pending_script_blocks_exit_injection(self):
-        """Пока сценарий не отработан, окно не подаёт команды выхода."""
-        app = self._app("0. Выход\nВыберите действие: ")
-        app._script_pending = 2
+    def test_pause_without_menu_confirmation_sends_nothing_more(self):
+        app = self._app("pause", rev=6)
+        app._ready_state = lambda: ("pause", 6)
         self.assertIsNone(app._diagnostic_menu_exit())
-        app.session.send.assert_not_called()
-        self.assertIn("сценарию", app.diagnostics_note)
+        app.session.send.assert_called_once_with(b"\r")
+        self.assertIn("паузы", app.diagnostics_note)
 
     def test_foreign_script_is_outside_the_boundary(self):
-        """Сценарий вне разрешённого набора не получает команду выхода."""
-        app = self._app("0. Выход\nВыберите действие: ")
-        app.diagnostic_script = "1=r,2=r"
+        app = self._app("menu", script="1=r,2=r")
         self.assertIsNone(app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
         self.assertIn("вне разрешённого", app.diagnostics_note)
 
-    def test_unknown_prompt_sends_nothing(self):
-        app = self._app("Отправляю пакет сброса...")
+    def test_pending_script_blocks_exit_injection(self):
+        app = self._app("menu")
+        app._script_pending = 2
         self.assertIsNone(app._diagnostic_menu_exit())
         app.session.send.assert_not_called()
-        self.assertTrue(app.diagnostics_note, "неудача должна быть записана")
+
+    def test_real_helper_records_revision_before_sending(self):
+        """P3: проверяется production helper, а не его копия в тесте."""
+        app = self._app("menu", rev=9)
+        app._script_pending = 1
+        app.play = mock.Mock()
+        app.play_scripted("1=t")
+        app.play.assert_called_once_with("1=t")
+        self.assertEqual(9, app._last_script_rev)
+        self.assertEqual(0, app._script_pending)
 
 
 class DiagnosticCloseChainTests(unittest.TestCase):
     """Настоящая цепочка close -> terminate для неизвестного состояния."""
 
-    def _app(self, live, alive=True):
+    def _app(self, ready, alive=True):
         app = gui_app.App.__new__(gui_app.App)
         app.offset = 0
         app.diagnostic = True
+        app.diagnostic_script = ""
         app.diagnostics_note = ""
         app.persist = False
         app.config = {}
         app.hint = mock.Mock()
         app.pal = {"text": "#000000"}
-        app.screen = mock.Mock()
-        app.screen.plain_text.return_value = live
+        app._script_pending = 0
+        app._last_script_rev = 0
+        app._ready_state = lambda: ready
         app._pump_once = lambda: None
         app._stop_confirmed = lambda: False
         app._remove_own_state = lambda: None
@@ -692,32 +646,27 @@ class DiagnosticCloseChainTests(unittest.TestCase):
         app.root.geometry.return_value = "80x24"
         app.session = mock.Mock()
         app.session.term = mock.Mock()
-        app.session.bytes_read = 1
         app.session.poll.return_value = None if alive else 0
         return app
 
     def test_unknown_state_keeps_session_and_window(self):
-        """Живой CLI без доказанного приглашения: ни ввода, ни закрытия."""
-        app = self._app("Отправляю пакет сброса...")
+        app = self._app((None, 0))
         app.close()
         app.session.terminate.assert_not_called()
         app.session.send.assert_not_called()
         app.root.destroy.assert_not_called()
-        self.assertIsNotNone(app.session, "сессия должна остаться живой")
         self.assertTrue(app.last_diagnostic_error)
 
     def test_finished_child_allows_normal_close(self):
-        """Процесс уже завершился: закрытие проходит обычным путём."""
-        app = self._app("Отправляю пакет сброса...", alive=False)
+        app = self._app((None, 0), alive=False)
         app.close()
         app.root.destroy.assert_called_once()
 
-    def test_known_menu_state_reaches_terminate_with_command(self):
-        app = self._app("0. Выход\nВыберите действие: ")
+    def test_confirmed_menu_reaches_terminate_with_command(self):
+        app = self._app(("menu", 7))
         app.close()
         app.session.terminate.assert_called_once()
-        options = app.session.terminate.call_args.kwargs
-        self.assertEqual(b"0\r", options.get("menu_exit"))
+        self.assertEqual(b"0\r", app.session.terminate.call_args.kwargs.get("menu_exit"))
 
 
 class ApnHelpViewportTests(unittest.TestCase):
