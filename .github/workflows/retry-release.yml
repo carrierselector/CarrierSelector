@@ -22,7 +22,12 @@ jobs:
       (github.event.workflow_run.event == 'workflow_dispatch' ||
        github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
+      # Повторяем только conclusion=failure; отменённый целиком запуск — no-op.
+      # Даём пулу runner восстановиться, не расходуя все попытки подряд.
+      - name: Wait before retrying transient failures
+        run: sleep 900
       # Не загружаем и не исполняем код или артефакты завершившегося запуска.
       - name: Rerun failed jobs on the same commit
         env:
